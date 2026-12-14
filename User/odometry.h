@@ -9,12 +9,12 @@
  * 换算使用 car_config.h 中的轮径和每转计数。
  ******************************************************************************
  */
-#ifndef __ODOMETRY_H
-#define __ODOMETRY_H
+#ifndef __ODOMETRY_H  /* 未定义此宏时才编译下文。 */
+#define __ODOMETRY_H  /* 标记本头文件已展开或启用该编译选项。 */
 
-#include "stm32f10x.h"
+#include "stm32f10x.h"  /* 引入stm32f10x.h中的接口与类型。 */
 
-typedef struct {
+typedef struct {  /* 为一组相关字段或取值定义类型。 */
     uint32_t time_ms;               /* 累计时间 ms */
     uint32_t distance_mm;           /* 累计路程 mm */
     uint32_t enc_last;              /* 上次前轮编码器累计计数（32 位） */
@@ -22,12 +22,12 @@ typedef struct {
 } odom_t;
 
 /* o：里程计对象；清零时间、距离、编码器基准。 */
-void     odom_reset(odom_t *o);
+void     odom_reset(odom_t *o);  /* 接口用途：重置里程与计时。 */
 /* o：里程计对象；每个控制周期调用一次，时间增加 10 ms。 */
-void     odom_tick(odom_t *o);
+void     odom_tick(odom_t *o);  /* 接口用途：将累计时间增加一个控制周期。 */
 /* o：里程计对象；enc_total：AT8236 返回的累计编码器计数。 */
 /* enc_total 是驱动板回传的累计数。
  * 相邻两次调用的差值才是新走过的脉冲，不能每拍都把总数加到里程上。 */
-void     odom_update(odom_t *o, int32_t enc_total);
+void     odom_update(odom_t *o, int32_t enc_total);  /* 接口用途：把新增编码器脉冲换算为里程。 */
 
 #endif /* __ODOMETRY_H */

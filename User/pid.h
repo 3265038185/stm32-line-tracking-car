@@ -7,14 +7,14 @@
  * Q8 定点数的实际增益等于保存值除以 256，适合没有 FPU 的 F103。
  ******************************************************************************
  */
-#ifndef __PID_H
-#define __PID_H
+#ifndef __PID_H  /* 未定义此宏时才编译下文。 */
+#define __PID_H  /* 标记本头文件已展开或启用该编译选项。 */
 
 /* kp、ki、kd 使用 Q8 整数表示。数值 256 表示系数 1；一次 pid_step 对应一个控制周期，连续调用才能形成积分和相邻两拍的差分。 */
 
-#include "stm32f10x.h"
+#include "stm32f10x.h"  /* 引入stm32f10x.h中的接口与类型。 */
 
-typedef struct {
+typedef struct {  /* 为一组相关字段或取值定义类型。 */
     /* ---------- 可调参数 ---------- */
     int16_t  kp_q8;         /* 比例增益，实际 Kp=kp_q8/256 */
     int16_t  ki_q8;         /* 积分增益，实际 Ki=ki_q8/256 */
@@ -31,12 +31,12 @@ typedef struct {
 } pid_t;
 
 /* p：PID 对象；设置默认参数并清除历史状态。 */
-void    pid_init(pid_t *p);
+void    pid_init(pid_t *p);  /* 接口用途：装入Q8增益并复位控制器。 */
 /* p：PID 对象；只清除误差、积分和滤波历史，保留当前 Kp/Ki/Kd。 */
-void    pid_reset_state(pid_t *p);
+void    pid_reset_state(pid_t *p);  /* 接口用途：清除积分和上次误差，避免旧转向带到新阶段。 */
 /* p：PID 对象；error：当前误差；返回已限幅的 steer 修正量。 */
 /* p 指向控制器的参数和上一拍的记忆。
  * error 通常是黑线相对于中心的偏移，返回本拍修正量，主程序再把它分配为左右轮差速。 */
-int16_t pid_step(pid_t *p, int32_t error);
+int16_t pid_step(pid_t *p, int32_t error);  /* 接口用途：计算本拍转向修正并更新PID历史。 */
 
 #endif /* __PID_H */

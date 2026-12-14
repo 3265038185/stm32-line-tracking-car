@@ -31,15 +31,15 @@
  *      我们平时用 C 语言开发，这段没有实际影响，照抄即可
  *=============================================================================*/
 /* Define to prevent recursive inclusion -------------------------------------*/
-#ifndef __STM32F10x_IT_H
-#define __STM32F10x_IT_H
+#ifndef __STM32F10x_IT_H  /* 未定义此宏时才编译下文。 */
+#define __STM32F10x_IT_H  /* 标记本头文件已展开或启用该编译选项。 */
 
-#ifdef __cplusplus
- extern "C" {
-#endif 
+#ifdef __cplusplus  /* 仅在此宏已定义时编译。 */
+ extern "C" {  /* 声明"C"。 */
+#endif   /* 结束条件编译范围。 */
 
 /* Includes ------------------------------------------------------------------*/
-#include "stm32f10x.h"
+#include "stm32f10x.h"  /* 引入stm32f10x.h中的接口与类型。 */
 
 /* Exported types ------------------------------------------------------------*/
 /* Exported constants --------------------------------------------------------*/
@@ -57,11 +57,11 @@ void SVC_Handler(void);			//系统服务调用中断处理函数
 void DebugMon_Handler(void);	//调试监视器中断处理函数
 void PendSV_Handler(void);		//可挂起系统服务调用中断处理函数
 void SysTick_Handler(void);		//系统滴答定时器中断处理函数
-void EXTI15_10_IRQHandler(void);
+void EXTI15_10_IRQHandler(void);  /* 接口用途：响应EXTI15硬件中断。 */
 
-#ifdef __cplusplus
+#ifdef __cplusplus  /* 仅在此宏已定义时编译。 */
 }
-#endif
+#endif  /* 结束条件编译范围。 */
 
 #endif /* __STM32F10x_IT_H */
 

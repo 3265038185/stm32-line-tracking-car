@@ -47,7 +47,7 @@
  * 中断入口由启动文件的向量表按函数名绑定。查定时或串口响应时要同时检查外设初始化、NVIC 使能和具体处理函数所在的编译单元；并非所有处理函数都集中在此文件。
  */
 #include "stm32f10x_it.h"		//包含中断函数声明头文件（对应 stm32f10x_it.h）
-#include "ultrasonic.h"
+#include "ultrasonic.h"  /* 引入ultrasonic.h中的接口与类型。 */
 
 /** @addtogroup STM32F10x_StdPeriph_Template
   * @{
@@ -64,9 +64,9 @@
 /*            Cortex-M3 Processor Exceptions Handlers                         */
 /******************************************************************************/
 /* HC-SR04 Echo 接在 EXTI14，STM32F1 将 EXTI10~15 共用一个向量。 */
-void EXTI15_10_IRQHandler(void)
+void EXTI15_10_IRQHandler(void)  /* 接口用途：响应EXTI15硬件中断。 */
 {
-  ultrasonic_echo_exti_handler();
+  ultrasonic_echo_exti_handler();  /* 记录回波边沿并换算距离。 */
 }
 
 /**
