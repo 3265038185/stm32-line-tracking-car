@@ -1,0 +1,15 @@
+Objects/
+Listings/
+*.uvguix.*
+*.exe
+*.log
+*.o
+*.axf
+*.bak
+*.pyc
+__pycache__/
+
+*.uvoptx
+.vscode/
+matlab/results/
+*.asv

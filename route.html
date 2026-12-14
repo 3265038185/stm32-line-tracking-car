@@ -1,0 +1,56 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>循迹小车 · 路线核对</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eff3f5;color:#162c40;font:15px/1.55 system-ui,"Microsoft Yahei",sans-serif}main{max-width:1200px;margin:auto;padding:3vw}header,nav,.row{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{justify-content:space-between;margin-bottom:18px}h1,h2,p{margin:0}h1{font-size:26px}small,p,details{color:#526776}section,aside{background:white;border:1px solid #dae2e8;border-radius:18px;padding:18px}article{display:grid;grid-template-columns:2.45fr 1fr;gap:16px}button,label,select{cursor:pointer;background:#edf3f5;border:0;border-radius:9px;padding:10px 14px;color:inherit;font:inherit}button:hover,label:hover{background:#d5e8eb}#play,label{background:#006d66;color:white}svg{width:100%;display:block}svg text{font-weight:600;fill:#304655;font-size:18px}input{width:100%;accent-color:#007769}#list button{display:block;width:100%;text-align:left;margin:4px 0;background:white;padding:9px}#list button.active{color:#00675e;background:#daf5ed;font-weight:bold}#list b{display:inline-block;width:40px;color:#62818b}#data{background:#142e40;color:white;border-radius:12px;padding:14px;margin-top:14px;white-space:pre-wrap;font:15px/1.8 monospace}details{margin-top:16px}summary{cursor:pointer}#title{color:#00786b;font-weight:bold}#hint{min-height:46px}#time{margin-left:auto} @media(max-width:780px){article{display:block}aside{margin-top:12px}section{padding:10px}nav{gap:6px}svg text{font-size:21px}}
+</style>
+<main><header><div><small>STM32F103 · 路线核对</small><h1>循迹小车运行图</h1></div><nav><button id="reset">路线预览</button><label>导入 TRACE<input id="file" type="file" hidden></label></nav></header>
+<article><section><div class="row"><span id="title"></span><small id="time"></small></div>
+<svg viewBox="0 0 820 592" aria-label="从左下发车，绕下圆、右侧避障、左上小圈，再向下穿过原十字停车">
+<defs><pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1" fill="#dae3ea"/></pattern></defs>
+<rect width="820" height="592" fill="url(#grid)"/>
+<g fill="none" stroke-linecap="round" stroke-linejoin="round"><path stroke="#bac7d1" stroke-width="10" d="M725 425V165"/><g id="road" stroke="#32495c" stroke-width="10"></g><path id="active" stroke="#08b696" stroke-width="8"/><path id="done" stroke="#00a88c" stroke-width="4"/></g>
+<rect x="699" y="274" width="52" height="54" fill="#f5ac51" rx="6"/><rect x="155" y="538" width="70" height="36" rx="5" fill="#142e40"/>
+<g><text x="29" y="447">发车 →</text><text x="244" y="564">终点</text><text x="110" y="115">小圈 ↻</text><text x="310" y="110">上交点</text><text x="392" y="344">环岛 ↺</text><text x="575" y="302">左绕 ↑</text><text x="70" y="513">① 向右</text><text x="211" y="516">② 向下</text><text x="466" y="55">← 外侧直道</text></g>
+<g id="car"><rect x="-19" y="-13" width="38" height="26" fill="#ff713f" stroke="white" stroke-width="3" rx="7"/><path d="M-6 -8L10 0L-6 8Z" fill="white"/></g></svg>
+<input type="range" min="0" max="10000" value="0" id="seek" aria-label="进度">
+<nav><button id="play">播放</button><button id="prev">上一步</button><button id="next">下一步</button><select id="speed" aria-label="倍率"><option>0.25</option><option>0.5</option><option selected>1</option><option>2</option><option>4</option></select> 倍</nav></section>
+<aside><h2 id="mode"></h2><p id="hint"></p><div id="list"></div><div id="data"></div></aside></article>
+<details open><summary>如何核对实车</summary>预览按照片示意，橙色箭头为车头，绿色为当前阶段。下方两次通过同一十字，左上小圈另有独立交点。绕障位置和动画时长仅作示意。<br>实车停稳后，在串口发送 TRACE 并换行（会冻结控制，复位后重新运行），保存七列逗号分隔文本后导入。最多约 16 秒。依次为毫秒、前排、中排、阶段、误差、左令、右令。实测仅高亮固件判定的路段，没有定位坐标，轮令不代表实测车速。</details></main>
+<script>
+const $=id=>document.getElementById(id),segments=[
+['起步 · 向右过十字','M42 476H190','向右直穿下方十字，保持来速。'],
+['接近环岛','M190 476H345','继续向右，等待下圆入口。'],
+['离开首个分叉','M345 476H405','越过入口前的分叉，保持直行。'],
+['切入下圆','M405 476H430','在切点附近向左转入环岛。'],
+['逆时针一圈','M430 476a130 130 0 1 0 0 -260a130 130 0 1 0 0 260','回到下方切点，沿水平方向向右出岛。'],
+['外侧直道与避障','M430 476H655Q725 476 725 406L725 397C725 363 646 372 646 335V260C646 224 725 227 725 190V154Q725 77 645 77H470C398 77 342 144 280 162','向上行驶时从车身左侧绕障，再右转回线，向左穿过上交点。'],
+['左上小圈','M280 162C163 198 56 190 57 121C58 25 218 16 250 90L280 162','顺时针绕一圈，再次经过上交点，向下离开。'],
+['返程 · 向下过十字','M280 162C331 294 190 314 190 476','回到起步时的十字，向下直穿。此处不能停车。'],
+['终点直道','M190 476V556','按来速穿越。接回窄线后恢复循迹，再见宽黑块低速直行 35 mm 停车。连续全黑 2 秒为备用判断。']]
+let sum=0,rows=[],t=0,playing=false,last=0
+const paths=segments.map(([name,d],i)=>{
+let p=document.createElementNS('http://www.w3.org/2000/svg','path');p.setAttribute('d',d);$('road').append(p)
+let start=sum,len=p.getTotalLength();sum+=len
+let b=document.createElement('button');b.innerHTML='<b>R'+i+'</b>'+name;b.onclick=()=>{if(rows.length){let r=rows.find(r=>r[3]==i);if(!r)return;jump(r[0])}else jump(start/sum*duration())};$('list').append(b)
+return {p,start,len,b}})
+function duration(){return rows.length?rows.at(-1)[0]:36000}
+function dots(n,k){return Array.from({length:k},(_,i)=>n&(1<<i)?'●':'○').join(' ')}
+function draw(){
+let r=rows.findLast(a=>a[0]<=t),s=t/36000*sum,i=r?r[3]:Math.max(0,paths.findLastIndex(a=>a.start<=s+1e-6)),{p,start,len}=paths[i],x=Math.max(0,s-start)
+paths.forEach(({b},j)=>{b.classList.toggle('active',j===i);b.disabled=!!rows.length&&!rows.some(a=>a[3]===j);b.style.opacity=b.disabled?.4:1})
+$('active').setAttribute('d',segments[i][1]);$('car').style.display=r?'none':''
+if(!r){let a=p.getPointAtLength(x),b=p.getPointAtLength(Math.min(len,x+1)),c=p.getPointAtLength(Math.max(0,x-1));$('car').setAttribute('transform','translate('+a.x+' '+a.y+') rotate('+Math.atan2(b.y-c.y,b.x-c.x)*180/Math.PI+')')}
+$('mode').textContent=r?'实车记录':'路线预览';$('title').textContent='R'+i+' · '+segments[i][0];$('hint').textContent=(r?'计划动作 · ':'')+segments[i][2]
+$('data').textContent=r?'前排  '+dots(r[1],5)+'\n中排  '+dots(r[2],4)+'\n误差  '+r[4]+'   左令 '+r[5]+'   右令 '+r[6]+'\n● 见黑   ○ 白底   左 → 右':t===36000?'终点 · 停车':'计划路线  /  非实测\n点击阶段可跳转，拖动进度可慢看'
+$('time').textContent=(t/1000).toFixed(2)+' / '+(duration()/1000).toFixed(2)+' s';$('seek').value=t/(duration()||1)*10000;$('play').textContent=playing?'暂停':'播放'}
+function jump(v){playing=false;t=Math.max(0,Math.min(duration(),v));draw()}
+function step(k){if(rows.length){let j=rows.findLastIndex(a=>a[0]<=t);jump(rows[Math.max(0,Math.min(j+k,rows.length-1))][0])}else paths[Math.max(0,Math.min(8,paths.findIndex(a=>a.b.classList.contains('active'))+k))].b.click()}
+$('prev').onclick=()=>step(-1);$('next').onclick=()=>step(1);$('reset').onclick=()=>{rows=[];jump(0)}
+$('seek').oninput=e=>jump(e.target.value/10000*duration())
+$('play').onclick=()=>{if(t>=duration())t=0;playing=!playing;last=performance.now();draw()}
+function frame(now){if(playing){t=Math.min(duration(),t+(now-last)*Number($('speed').value));if(t>=duration())playing=false;draw()}last=now;requestAnimationFrame(frame)}
+$('file').onchange=async e=>{let file=e.target.files[0];if(!file)return;let a=(await file.text()).split(/\r?\n/).map(l=>l.trim().split(',').map(x=>x.trim()?Number(x):NaN)).filter(v=>v.length===7&&v.every(Number.isInteger)&&v[0]>=0&&v[1]>=0&&v[1]<32&&v[2]>=0&&v[2]<16&&v[3]>=0&&v[3]<=8)
+e.target.value='';if(!a.length||a.some((v,i)=>i&&v[0]<a[i-1][0]))return alert('请选择一次 TRACE 导出的七列数据，时间需递增。')
+let origin=a[0][0];a.forEach(v=>v[0]-=origin);rows=a;jump(0)}
+draw();requestAnimationFrame(frame)
+</script></html>
