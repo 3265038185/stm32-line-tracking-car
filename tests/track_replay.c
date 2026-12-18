@@ -1018,7 +1018,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         run(4, 6, 80);  /* 调用 run。 */
         assert(wheel[0] == TRACK_REFERENCE_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(31, 15, 10); run(4, 6, 100);  /* 调用 run，调用 run。 */
-        assert(stage() == 1 && wheel[0] == TRACK_REFERENCE_SPEED && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(stage() == 1 && wheel[1] == wheel[0]);
+        assert(wheel[0] >= (int)PACE_FORK_MM_S-1 && wheel[0] <= (int)PACE_FORK_MM_S);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "rear")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         assert(wheel[0] == TRACK_REFERENCE_SPEED && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 1, 30); /* 前排居中，中排见左线：车头朝左，两侧差速向右回正 */

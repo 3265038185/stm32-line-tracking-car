@@ -81,6 +81,14 @@ int main(void)
     pace_t p = {0};
     unsigned i;
     short_straight();
+    for (i=0; i<2; ++i) {
+        pace_t test = {0};
+        int16_t l=285, r=285;
+        for (int tick=0; tick<8; ++tick) {
+            pace_bend(&test,i ? 8u : 2u,0,l,r,&l,&r);
+            assert(l+r==570 && (i ? l>r : r>l)); /* 小偏移保留前进量。 */
+        }
+    }
     for(i=0;i<4;i++) calibration(i&1,i&2);
     for(i=0;i<=100;i++) {
         pace_sample(&p,i,i/10+1,i/10*120u,i/10*30u);

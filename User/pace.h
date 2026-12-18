@@ -37,6 +37,8 @@ typedef struct {
     uint8_t steady;               /* 上一拍有无足够稳定的直线证据。 */
     uint8_t gap_ticks;            /* 记录连续看不到线的拍数。 */
     uint8_t edge_ticks, edge_mask;  /* 仅对持续压住同一外沿的情形允许转入原来的急转。 */
+    uint16_t road_limit;  /* 单拍路段限速，零表示采用原有分区。 */
+    uint8_t trim_ticks;   /* 内侧探头连续偏移时长，防止小抖动触发大转向。 */
     uint8_t started;              /* 只有第一次给出非零轮令时启动计时。 */
     uint32_t start_tick;          /* 从发车开始的基准拍，包含避障等待和漏拍。 */
 } pace_t;

@@ -105,6 +105,30 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
     int16_t speed = (*left + *right) / 2;  /* 不主动推高普通巡航速度。 */
     int16_t wanted, limit;
     int8_t sign = (mask & 3u) ? 1 : -1;
+    /* 短时压到左二或右二，保留前进量，通过差速找回中央。
+     * 连续偏移超过80毫秒，或外侧探头亮起，仍由原弯道算法接手。 */
+    if (!ring && mask == 4u && p->trim_ticks && p->trim_ticks <= 80u / CONTROL_PERIOD_MS &&
+        mean >= 180 && diff >= -35 && diff <= 35) {
+        /* 小偏移回中后，收掉残余差速。保持车身前进量，避免马上反向纠偏。 */
+        diff = diff > 10 ? diff - 10 : diff < -10 ? diff + 10 : 0;
+        *left = mean - diff;
+        *right = mean + diff;
+        if (!diff) p->trim_ticks = 0;
+        return;
+    }
+    if (!ring && mean > 0 && (mask == 2u || mask == 6u || mask == 8u || mask == 12u)) {
+        if (p->trim_ticks < 255u) p->trim_ticks++;
+        if (p->trim_ticks <= 80u / CONTROL_PERIOD_MS && mean >= 180 && diff >= -60 && diff <= 60) {
+            wanted = sign * ((mask & 4u) ? 18 : 35);
+            if (diff < wanted - 10) diff += 10;
+            else if (diff > wanted + 10) diff -= 10;
+            else diff = wanted;
+            *left = mean - diff;
+            *right = mean + diff;
+            p->edge_ticks = 0;
+            return;
+        }
+    } else p->trim_ticks = 0;
     if (mask != p->edge_mask) p->edge_ticks = 0u;  /* 换侧或回中就重计。 */
     p->edge_mask = mask;
     if (mask == 1u || mask == 16u) {
@@ -151,6 +175,8 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
     uint32_t old = p->scale_q8 ? p->scale_q8 : ONE_Q8;  /* 上电时倍率从一开始。 */
     uint32_t limit = DRIVER_COMMAND_LIMIT;  /* 驱动板发出指令前还有独立硬限制。 */
 
+    uint32_t road = p->road_limit ? p->road_limit : PACE_CRUISE_MM_S;
+    p->road_limit = 0;  /* 一次性使用，不能把入口限速带到独立避障动作。 */
     if (peak && !p->started) {
         p->start_tick = now;  /* 从第一条非零轮令开始计时，不包括上电自检。 */
         p->started = 1u;
@@ -195,7 +221,7 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
     if (PACE_ENABLE && p->gain_milli && mode != PACE_STANDARD && left + right > 0) {
         /* 出岛时原控制器会叠加巡航量。对两侧用同一系数限速，
          * 既保护短直道末端，又不把差速转弯截成两侧等速。 */
-        uint32_t ceiling = PACE_CRUISE_MM_S * 2000u * ONE_Q8 /
+        uint32_t ceiling = road * 2000u * ONE_Q8 /
             ((uint32_t)(left + right) * p->gain_milli);
         if (p->valid_motion && left > 0 && right > 0 &&
             (mode == PACE_STRAIGHT || mode == PACE_CONNECTOR || mode == PACE_BEND)) {
@@ -218,6 +244,12 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
                 (difference * p->gain_milli);
             if (scale > yaw_limit) scale = yaw_limit;
         }
+    }
+    /* 未完成标定也要在分叉前收速，保持原左右轮比例。 */
+    if (PACE_ENABLE && !p->gain_milli && road <= PACE_FORK_MM_S &&
+        left + right > (int32_t)(2u * road)) {
+        uint32_t entry = 2u * road * ONE_Q8 / (uint32_t)(left + right);
+        if (scale > entry) scale = entry;
     }
     p->scale_q8 = (uint16_t)scale;  /* 保存本拍实际倍率，供下拍平滑过渡。 */
     p->left = (int16_t)((int32_t)left * (int32_t)scale / 256);  /* 有符号乘法保证反转方向不变。 */

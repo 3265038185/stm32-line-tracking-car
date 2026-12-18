@@ -189,6 +189,9 @@
  * PACE_ENABLE 改成 0 可关闭提速，便于和原车对比。这里没有60秒强制停车逻辑。 */
 #define PACE_ENABLE              1u    /* 1 自动标定，0 保持原有的轮速控制。 */
 #define PACE_LEARN_COMMAND      220     /* 收到有效回包但还未测出轮速时，匀速标定用的直道轮令上限。 */
+#define PACE_ROAD_MM_S         205u    /* 普通直道与轻微偏航共用同一上限。 */
+#define PACE_FORK_MM_S         155u    /* 下十字过后预先收速，留时间区分两个分叉。 */
+#define PACE_ENTRY_MM_S        120u    /* 第一处分叉至真正入环的前进上限。 */
 #define PACE_CRUISE_MM_S       245u    /* 短赛道统一车身速度上限，不为起步或出岛直线另加冲刺档。 */
 #define PACE_BEND_MM_S         285u    /* 弯道差速按原基准换算，左右轮均值仍受统一上限保护。 */
 #define PACE_RING_MM_S         205u    /* 下环稳定弧段以原基准130为参考。 */

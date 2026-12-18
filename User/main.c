@@ -2365,6 +2365,14 @@ publish_wheels:
             pace_mode = route == UPPER_IN ? PACE_CONNECTOR : PACE_STRAIGHT;  /* 稳定窄线才标定。 */
         else pace_mode = PACE_BEND;  /* 普通弯和返程沿用原先的差速比例。 */
     }
+    /* 十字直穿完成后就收速，不等最左探头扫到入口才刹车。 */
+    if (route == LOWER_CLEAR || route == LOWER_IN ||
+        (route == LOWER_OUT && g_control_ticks - lower_entry_tick < LOWER_COMMIT_TICKS))
+        g_car.pace.road_limit = PACE_ENTRY_MM_S;
+    else if (route == LOWER_FIRST && !crossing)
+        g_car.pace.road_limit = PACE_FORK_MM_S;
+    else if (route == START_X || route == LOWER_FIRST || route == UPPER_IN)
+        g_car.pace.road_limit = PACE_ROAD_MM_S;
     pace_drive(&g_car.pace, g_control_ticks, pace_mode, output_left, output_right);  /* 共同缩放两侧，保存实际指令。 */
     send_wheel_command(g_car.pace.left, g_car.pace.right);  /* 串口输出换算后的速度。 */
     if (ring_event && !fault && state != RUN_FINISH) oled_show_ring(ring_event);  /* 所列条件同时成立时，提交当前路线阶段。 */
