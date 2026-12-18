@@ -674,6 +674,11 @@
               <FilePath>.\User\tracklogic.c</FilePath>
             </File>
             <File>
+              <FileName>pace.c</FileName>
+              <FileType>1</FileType>
+              <FilePath>.\User\pace.c</FilePath>
+            </File>
+            <File>
               <FileName>odometry.c</FileName>
               <FileType>1</FileType>
               <FilePath>.\User\odometry.c</FilePath>
@@ -727,6 +732,11 @@
               <FileName>tracklogic.h</FileName>
               <FileType>5</FileType>
               <FilePath>.\User\tracklogic.h</FilePath>
+            </File>
+            <File>
+              <FileName>pace.h</FileName>
+              <FileType>5</FileType>
+              <FilePath>.\User\pace.h</FilePath>
             </File>
             <File>
               <FileName>odometry.h</FileName>

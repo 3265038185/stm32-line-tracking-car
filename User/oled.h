@@ -23,6 +23,8 @@ void oled_show_encoder_jump(uint32_t l0, uint32_t l1, uint32_t r0, uint32_t r1);
 /* line1/line2：以 '\0' 结尾的字符串，显示在两行中。 */
 /* 参数是两条以零字符结尾的字符串。
  * 例如第一行 STOP，第二行 NO LINE，表示避障回线搜索结束仍缺少可信的原线。 */
+/* 前两行保留 STOP / END，最后两行显示计时和前左轮累计里程。 */
+void oled_show_result(uint32_t elapsed_ms, uint32_t distance_mm, uint16_t gain_milli);
 void oled_show_status(const char *line1, const char *line2);  /* 接口用途：提交两行状态文字。 */
 /* 停车后一次性显示故障现场；每项最多显示9999。 */
 void oled_show_avoid_fault(const char *reason, uint32_t stage,

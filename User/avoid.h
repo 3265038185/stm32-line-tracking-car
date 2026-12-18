@@ -43,9 +43,12 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     /* pose_l/r 是计算姿态时的上一对编码器读数；
      * last_seen_mm 记录上次前排见线的位置，verified_mm 和 paired_mm 分别累计前排、前中两排共同确认的行程。 */
     uint32_t pose_l, pose_r, last_seen_mm, verified_mm, paired_mm;  /* 声明pose_l、pose_r、上次已检测标志毫米、持续跟线确认距离、paired_mm。 */
+    float clear_at_mm;  /* 距离右转安全位置还需沿原道前进的距离，单位毫米。 */
     float lateral_mm, heading_rad; /* 以入段直线为零，向左为正；只在避障期间积分 */
     /* 编码器行程先取绝对值，sign_l/r 用上一拍轮令的方向补回正负号。
      * 这样左、右轮反转时也能估计朝向。 */
+    int8_t forward_l, forward_r;  /* 直行时每个编码器计数变化的符号，0 代表未知。 */
+    uint8_t signed_feedback;  /* 位0、位1分别表示左、右编码器已验证反转时符号也会反转。 */
     int8_t sign_l, sign_r;  /* 声明方向符号左、方向符号右。 */
     /* verifying 表示正在核对候选原线，verify_blank 标记中间漏看过线，confirm_from_gap 用于在近回波消失后回到正确的接近阶段。 */
     uint8_t verifying, verify_blank, confirm_from_gap;  /* 声明verifying、verify_blank、断线上接近障碍标志。 */

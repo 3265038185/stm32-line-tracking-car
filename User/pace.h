@@ -1,0 +1,48 @@
+#ifndef CAR_PACE_H
+#define CAR_PACE_H
+
+#include <stdint.h>
+
+/*
+ * main.c 选择路线后，pace_bend 只在轮速已标定的窄线段修正差速。
+ * 随后 pace_drive 给两侧同乘一个系数，在提速时保留轮速比。
+ * 倍率用 Q8 表示，256 代表原速，512 代表两倍指令。
+ */
+typedef enum {
+    PACE_STANDARD,       /* 无可靠线形、故障、停车定位等情况，直接沿用原轮令。 */
+    PACE_STRAIGHT,       /* 起步直道，前中排方向一致时允许测定车速。 */
+    PACE_PASS,           /* 确认直穿第一个十字时保持来速，不学习宽线。 */
+    PACE_CONNECTOR,      /* 出环后的短直道，与起步直道共用限速。 */
+    PACE_BEND,           /* 单条线上的普通纠偏和返程。 */
+    PACE_RING,           /* 下环已进入稳定弧段，尚未开启出口识别。 */
+    PACE_SMALL_LOOP,     /* 左上小圈，保持两侧指令的几何比例。 */
+    PACE_APPROACH,       /* 新回波提示即将接近障碍物，预留减速距离。 */
+    PACE_GUARD,          /* 切点、路口、慢行接近障碍和回线交接。 */
+    PACE_AVOID,          /* 只补偿实测明显偏慢的底盘，受避障独立上限保护。 */
+    PACE_GAP             /* 短暂探头空白时禁止继续增加倍率。 */
+} pace_mode_t;
+
+typedef struct {
+    int16_t left, right;          /* 实际输出到 AT8236 的指令，仍以车头向前为正。 */
+    uint16_t scale_q8;            /* 本拍真正采用的共同倍率。 */
+    uint16_t gain_milli;          /* 单位指令对应的 mm/s 乘以 1000，0 代表尚未测准。 */
+    uint32_t frame, sample_tick;  /* 最近收到的累计编码器帧和时刻。 */
+    uint32_t prev_l, prev_r;      /* 两个前轮上次的计数，按无符号数处理回绕。 */
+    uint32_t learn_tick;          /* 匀速标定窗口的起点，单位为控制拍。 */
+    uint32_t learn_l, learn_r;    /* 对应起点的两个轮计数。 */
+    uint16_t learn_cmd;           /* 采样期间的平均轮令参考值。 */
+    int8_t forward_l, forward_r;   /* 各轮前进时累计计数可能增加也可能减少，由匀速窗口学习。 */
+    uint8_t learning;             /* 0 未采集，1 等待轮速稳定，2 测距中。 */
+    uint8_t valid_motion;         /* 新帧中至少一个车轮有实际进展。 */
+    uint8_t steady;               /* 上一拍有无足够稳定的直线证据。 */
+    uint8_t gap_ticks;            /* 记录连续看不到线的拍数。 */
+    uint8_t edge_ticks, edge_mask;  /* 仅对持续压住同一外沿的情形允许转入原来的急转。 */
+    uint8_t started;              /* 只有第一次给出非零轮令时启动计时。 */
+    uint32_t start_tick;          /* 从发车开始的基准拍，包含避障等待和漏拍。 */
+} pace_t;
+
+void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old_r, int16_t *left, int16_t *right);
+void pace_sample(pace_t *p, uint32_t now, uint32_t frame, uint32_t fl, uint32_t fr);
+void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t right);
+uint32_t pace_elapsed_ms(const pace_t *p, uint32_t now);
+#endif

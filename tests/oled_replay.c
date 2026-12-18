@@ -74,6 +74,16 @@ int main(void)  /* 接口用途：运行固件主循环。 */
     oled_show_status("STOP","END");  /* 提交两行状态文字。 */
     flush_screen();  /* 调用 flush_screen。 */
     assert(!memcmp(visible[0],"STOP ",5) && visible[2][0]==' ');  /* 校验模拟结果，不满足条件时报告失败。 */
+    oled_show_result(58070u, 9315u, 320u);  /* 检查个位百分秒的补零和毫米单位。 */
+    flush_screen();
+    assert(!memcmp(visible[0],"STOP ",5) && !memcmp(visible[1],"END ",4));
+    assert(!memcmp(visible[2],"T=58.07s ",9) && !memcmp(visible[3],"D=9315mm G=320 ",15));
+    oled_show_result(150000u, 0u, 0u);  /* 超过一分钟不能回绕或只显示余数。 */
+    flush_screen();
+    assert(!memcmp(visible[2],"T=150.00s ",10) && !memcmp(visible[3],"D=0mm G=0 ",10));
+    oled_show_result(0xffffffffu, 0xffffffffu, 65535u);
+    flush_screen();
+    assert(!memcmp(visible[3],"D=4294967295mm G=9999",21));  /* 验证最长一行不会越界。 */
     failed=1;  /* 将failed置为1。 */
     oled_show_ring("R7 SEEK");  /* 提交当前路线阶段。 */
     oled_service();  /* 在控制间隙刷新最多两个字符。 */

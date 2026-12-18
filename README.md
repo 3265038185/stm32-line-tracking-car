@@ -2,6 +2,10 @@
 
 四轮差速小车，基于 STM32F103C8T6、前排五路灰度探头、中排四路循迹探头和 AT8236 四路编码器驱动板。前排选择路线，中排辅助对齐底盘，舵机带动 HC-SR04 测距。无需蓝牙即可运行。
 
+## 短赛道版本
+
+[短赛道提速与实车计时](提速与计时.md) 包含首次试车步骤、速度换算、OLED 字段和回放数据。默认关闭出岛后的额外冲刺，按两前轮编码器标定轮速。起步直道和出岛直道共用 245 mm/s 的估算上限。60 秒是目标，实车成绩以跑完正确路线并停稳的实测为准。
+
 ## 从这里开始
 
 1. 对照 [接线说明](接线说明.md) 和 [引脚与参数](User/car_config.h) 检查接线。前排从左到右为 OUT5 至 OUT1，中排从左到右为 X1 至 X4。
@@ -17,6 +21,7 @@
 |---|---|
 | 路线控制 | [main.c](User/main.c) 每 1 ms 采集交叉信号，每 10 ms 执行控制 |
 | 循迹 | [sensor.c](User/sensor.c) 多数表决与选线，[pid.c](User/pid.c) Q8 定点控制 |
+| 速度控制 | [pace.c](User/pace.c) 编码器标定、弯道差速、统一限速及发车计时 |
 | 避障 | [avoid.c](User/avoid.c) 分段绕行与回线，[ultrasonic.c](User/ultrasonic.c) 测距与舵机 |
 | 电机 | [at8236.c](User/at8236.c) USART1 命令和编码器反馈 |
 | 调试 | [bluetooth.c](User/bluetooth.c) USART3 命令、[oled.c](User/oled.c) 状态显示、[MATLAB](matlab/) 调参 |
@@ -31,6 +36,12 @@ Windows 安装 GCC 并加入 PATH 后，在工程根目录的 PowerShell 运行�
 .\tests\run_replay.ps1
 ```
 
-覆盖 OLED、舵机和路线控制。硬件回放使用简化模型，连续多障碍与不同编码器回传周期下仍可能丢线。更换轮胎或赛道需要重新验证。独立阶跃试验使用 test_main.c，与正式 main.c 分开编译。
+安装 Python 3 后可以用以下命令增加整圈、连续短弯和舵机联动测试，结果保存在 `Objects/pace_results.csv`。
+
+```powershell
+.	estsun_replay.ps1 -Full
+```
+
+基础用例覆盖 OLED、舵机、速度标定和路线控制。硬件回放使用简化模型，连续多障碍与不同编码器回传周期下仍可能丢线。更换轮胎或赛道需要重新验证。独立阶跃试验使用 test_main.c，与正式 main.c 分开编译。
 
 [原理与调试记录](小车固件原理与调试手册.md) 和 [早期避障验收记录](避障检查与验收.md) 保留设计背景。请以当前源码为准。Library 和 Start 中的 ST、Arm 组件保留各自原始版权声明，未为这些文件另行授权。

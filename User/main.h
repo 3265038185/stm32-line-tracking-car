@@ -17,6 +17,7 @@
 #include "pid.h"  /* 引入pid.h中的接口与类型。 */
 #include "ultrasonic.h"  /* 引入ultrasonic.h中的接口与类型。 */
 #include "odometry.h"  /* 引入odometry.h中的接口与类型。 */
+#include "pace.h"          /* 分段轮速换算与计时。 */
 #include "tracklogic.h"  /* 引入tracklogic.h中的接口与类型。 */
 #include "avoid.h"  /* 引入avoid.h中的接口与类型。 */
 #include "oled.h"  /* 引入oled.h中的接口与类型。 */
@@ -37,6 +38,7 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     sensor_t  sensor;  /* 声明探头。 */
     pid_t     pid;            /* 转向环（外环，位置式 PD+I） */
     odom_t    odom;  /* 声明odom。 */
+    pace_t    pace;         /* 保存本次运行实测的轮速系数，复位后从原速重新标定。 */
     track_t   track;  /* 声明track。 */
     avoid_t   avoid;  /* 声明避障。 */
     uint32_t  path_matches;  /* 本次上电找到有效前排历史的控制周期数 */

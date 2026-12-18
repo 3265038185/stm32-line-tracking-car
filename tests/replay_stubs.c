@@ -40,6 +40,17 @@ void EXTI_ClearITPendingBit(uint32_t line) { (void)line; }  /* 接口用途：�
 void oled_init(void) { }  /* 接口用途：初始化屏幕并执行一次物理清屏。 */
 void oled_clear(void) { }  /* 接口用途：清除待显示的文字。 */
 void oled_service(void) { }  /* 接口用途：在控制间隙刷新最多两个字符。 */
+#ifdef REPLAY_SERVO
+/* 联合回放直接执行舵机扫掠和等待逻辑。两项测距输入由赛道模型提供，
+ * 因此给带寄存器访问的同名函数单独命名，避免链接时与模型重名。 */
+#define ultrasonic_poll hardware_ultrasonic_poll
+#define ultrasonic_get_distance_cm hardware_ultrasonic_get_distance_cm
+#include "../User/ultrasonic.c"
+void TIM_SetCompare1(TIM_TypeDef *timer, uint16_t pulse)
+{
+    (void)timer; (void)pulse;  /* 主机不写硬件 PWM 寄存器。 */
+}
+#else
 void ultrasonic_init(void) { }  /* 接口用途：设置测距引脚、微秒计时器与外部中断。 */
 
 /* SG90 云台：桌面回放不驱动舵机，扫描保持空闲，不影响原有用例。 */
@@ -60,8 +71,10 @@ uint8_t servo_side_ready(void) { return 0; }  /* 接口用途：控制舵机 ser
 uint8_t servo_radar_take_done(void) { return 0; }  /* 接口用途：控制舵机 servo_radar_take_done。 */
 uint16_t servo_radar_min_cm(void) { return 0; }  /* 接口用途：控制舵机 servo_radar_min_cm。 */
 uint8_t servo_radar_min_deg(void) { return 0; }  /* 接口用途：控制舵机 servo_radar_min_deg。 */
+#endif
 void oled_show_side(int16_t cm, uint8_t stage, uint8_t angle)  /* 接口用途：更新显示 oled_show_side。 */
 { (void)cm; (void)stage; (void)angle; }
+#ifndef REPLAY_SERVO
 void servo_sweep_begin(uint32_t now) { (void)now; }  /* 接口用途：启动右侧扫描。 */
 void servo_sweep_stop(uint32_t now) { (void)now; }  /* 接口用途：停止侧扫并让探头回正。 */
 int16_t servo_sweep_step(uint32_t now, int16_t echo_cm) { (void)now; (void)echo_cm; return -1; }  /* 接口用途：处理当前回波并推进侧扫。 */
@@ -69,6 +82,7 @@ uint8_t servo_sweep_active(void) { return 0; }  /* 接口用途：控制舵机 s
 uint8_t servo_sweep_take_cycle(int16_t *min_cm, uint8_t *min_deg)  /* 接口用途：控制舵机 servo_sweep_take_cycle。 */
 { (void)min_cm; (void)min_deg; return 0; }
 uint8_t servo_sweep_front_blocked(void) { return 0; }  /* 接口用途：控制舵机 servo_sweep_front_blocked。 */
+#endif
 void oled_show_distance(uint16_t cm, uint8_t stage, int16_t error, uint8_t mask,
                         uint8_t flags, uint8_t centered, uint8_t raw,
                         uint8_t at_front, uint8_t servo_angle)  /* 接口用途：更新显示 oled_show_distance。 */

@@ -62,13 +62,20 @@ void USART_SendData(USART_TypeDef *port, uint16_t data)  /* 声明外设配置�
     for (i=0; i<4; ++i) {  /* 按初值、继续条件和步进依次处理各项。 */
         double speed = -1000.0 * channel[3-i]; /* D,C,B,A = FL,FR,RL,RR */
         wheel[i] = (int16_t)(speed + (speed >= 0 ? 0.5 : -0.5));  /* 按条件选择两个候选值之一，写入wheel[i]。 */
-        assert(abs_i16(wheel[i]) <= TRACK_SPEED_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(abs_i16(wheel[i]) <= DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
     }
     length = 0;  /* 清零或复位length。 */
 }
 static const char *ring_label;  /* 跨调用保留ring_label。 */
 void oled_show_ring(const char *label) { ring_label=label; }  /* 接口用途：提交当前路线阶段。 */
 void oled_show_tuning(int16_t e,int16_t l,int16_t r) { (void)e; (void)l; (void)r; }  /* 接口用途：更新显示 oled_show_tuning。 */
+static uint32_t displayed_ms;  /* 记录终点计时，便于对照发车和最后一拍。 */
+void oled_show_result(uint32_t elapsed_ms, uint32_t distance_mm, uint16_t gain_milli)
+{
+    displayed_ms = elapsed_ms;
+    assert(gain_milli==g_car.pace.gain_milli);
+    assert(distance_mm == g_car.odom.distance_mm);  /* 成绩来自实际的里程计。 */
+}
 static const char *status_title;  /* 跨调用保留status_title。 */
 void oled_show_status(const char *a,const char *b) { status_title=a; message = b; }  /* 接口用途：提交两行状态文字。 */
 void oled_show_avoid_fault(const char *reason, uint32_t stage, uint32_t q,
@@ -90,8 +97,8 @@ static void run(int front, int middle, unsigned ticks)  /* 接口用途：调用
         control_step();  /* 执行一次10毫秒控制，采样后决定轮速。 */
         while (!bluetooth_tx_empty()) tx_ready();  /* 条件为真就重复，条件失效后退出循环。 */
         assert(wheel[0] == wheel[2] && wheel[1] == wheel[3]); /* 普通轮同侧同速 */
-        assert(wheel[0] >= -TRACK_SPEED_LIMIT && wheel[0] <= TRACK_SPEED_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(wheel[1] >= -TRACK_SPEED_LIMIT && wheel[1] <= TRACK_SPEED_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(wheel[0] >= -DRIVER_COMMAND_LIMIT && wheel[0] <= DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(wheel[1] >= -DRIVER_COMMAND_LIMIT && wheel[1] <= DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
     }
 }
 
@@ -247,6 +254,7 @@ static void check_finish_distance(void)  /* 接口用途：调用 check_finish_d
     assert(g_car.track.state==RUN_FINISH && !wheel[0] && !wheel[1]);  /* 校验模拟结果，不满足条件时报告失败。 */
 }
 
+#ifndef LAP_REPLAY  /* 完整赛道计时仿真复用以上传感器和串口，不重复引入程序入口。 */
 int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
 {
     int inner, before, i;  /* 本句完成前面启动的计算或调用。 */
@@ -255,6 +263,34 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
     track_init(&g_car.track);  /* 清除上一次运行记录。 */
     avoid_init(&g_car.avoid);  /* 清空绕障状态并标记距离未知。 */
     run(4, 6, 120);  /* 调用 run。 */
+    if (!strcmp(argv[1],"s4-open-side")) {
+        avoid_t a; sensor_t line={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_PARALLEL; a.encoder_tick=20; a.encoder_frame=total_frame;
+        a.heading_rad=a.leg_angle; a.sweep_cycle_min_cm=0;  /* 右方扫到空处，斜边尚未走完。 */
+        assert(avoid_step(&a,21,-1,1,&line,&l,&r) && l>0 && r>0 && a.state==AVOID_PARALLEL);
+        assert(avoid_step(&a,22,5,1,&line,&l,&r) && !l && !r && a.state==AVOID_FAILED);
+        return 0;  /* 近障依旧立即停止。 */
+    }
+    if (!strcmp(argv[1],"clear-handoff")) {
+        g_car.avoid.handoff_guard=1u; g_car.avoid.handoff_tick=g_control_ticks;  /* 复现回线后没有任何正回波。 */
+        run(4,6,AVOID_HANDOFF_MS/CONTROL_PERIOD_MS-1u);
+        assert(g_car.avoid.handoff_guard);  /* 不可提早跳过保护。 */
+        run(4,6,1);
+        assert(!g_car.avoid.handoff_guard && wheel[0]>0 && wheel[1]>0);  /* 期满恢复巡航。 */
+        return 0;
+    }
+    if (!strcmp(argv[1],"lower-pulse")) {
+        /* 2 ms干扰不能推进路线，3 ms真实横线在主循环采样前已经消失。 */
+        for (i=0;i<10;i++) {
+            front_bits = (i==3 || i==4) ? 31u : 4u;
+            SysTick_Handler();
+        }
+        control_step(); run(4,6,3);
+        assert(stage()==0);
+        short_x(31,4); run(4,6,3);
+        assert(stage()==1 && wheel[0] && wheel[0]==wheel[1]);
+        return 0;
+    }
     if (!strcmp(argv[1],"global-black")) {  /* 检查括号内判据的反向结果。 */
         run(31,0,350);  /* 调用 run。 */
         assert(g_car.track.phase==END_WAIT && g_car.track.state!=RUN_FINISH);  /* 校验模拟结果，不满足条件时报告失败。 */
@@ -968,8 +1004,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         while (*p) encoder_rx_byte(*p++);  /* 条件为真就重复，条件失效后退出循环。 */
         at8236_poll();  /* 解析已收齐的驱动板数据帧。 */
         assert(at8236_encoder_total(0)==11 && at8236_encoder_frame()==4);  /* 校验模拟结果，不满足条件时报告失败。 */
-        at8236_set_axles(-90,120,TRACK_SPEED_LIMIT+45,-TRACK_SPEED_LIMIT-25);  /* 按实际通道和安装方向排列四轮命令。 */
-        assert(wheel[0]==-90 && wheel[1]==120 && wheel[2]==TRACK_SPEED_LIMIT && wheel[3]==-TRACK_SPEED_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
+        at8236_set_axles(-90,120,DRIVER_COMMAND_LIMIT+45,-DRIVER_COMMAND_LIMIT-25);  /* 按实际通道和安装方向排列四轮命令。 */
+        assert(wheel[0]==-90 && wheel[1]==120 && wheel[2]==DRIVER_COMMAND_LIMIT && wheel[3]==-DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "pace")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         assert(wheel[0] == TRACK_REFERENCE_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(2, 2, 40);  /* 调用 run。 */
@@ -1097,7 +1133,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             for (i=0;i<32;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
                 run(8,6,1);  /* 调用 run。 */
                 assert(wheel[0]+wheel[1]==2*SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
-                assert(wheel[0]<=TRACK_SPEED_LIMIT && wheel[1]<=TRACK_SPEED_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
+                assert(wheel[0]<=DRIVER_COMMAND_LIMIT && wheel[1]<=DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
             }
             assert(wheel[0]-wheel[1]>=160);  /* 校验模拟结果，不满足条件时报告失败。 */
             for (i=0;i<405;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
@@ -1261,6 +1297,14 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(!message && stage() == 7 && wheel[0] > 0 && wheel[1] > wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 6, 90);  /* 调用 run。 */
         assert(stage() == 7 && wheel[0] == wheel[1] && wheel[0] == SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+        if (!strcmp(argv[1],"video-lower-pulse")) {
+            advance_mm(145); run(4,6,10);  /* 上方交点离开后已确认原道。 */
+            short_x(31,4); run(4,6,3);  /* 3 ms全黑，控制拍只读到恢复后的中央线。 */
+            assert(stage()==8 && wheel[0]>0 && wheel[0]==wheel[1]);
+            run(4,6,12); run(31,0,1); check_finish_distance();
+            assert(g_car.track.state==RUN_FINISH && displayed_ms>0);
+            return 0;
+        }
         if (!strcmp(argv[1],"post-ring-obstacle")) {  /* 检查括号内判据的反向结果。 */
             run(2,1,35); /* 前排左内、中排左外：整车带偏差，仍有一致的窄线证据 */
             next_echo=14; run(2,1,7); next_echo=13; run(2,1,1);  /* 设置下一回波，取值为14，调用 run，设置下一回波，取值为13，调用 run。 */
@@ -1461,12 +1505,12 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(stage()==5 && abs_i16(wheel[0]-wheel[1])<=4);  /* 校验模拟结果，不满足条件时报告失败。 */
         assert(ring_label && !strncmp(ring_label,"LINE OK",7));  /* 校验模拟结果，不满足条件时报告失败。 */
         advance_mm(10); run(4, 0, 65); /* 仅前排稳定居中也能从低速升至巡航 */
-        assert(wheel[0] == CONNECTOR_CRUISE_SPEED && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(wheel[0] == (PACE_ENABLE ? TRACK_REFERENCE_SPEED : CONNECTOR_CRUISE_SPEED) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4,0,2); run(4,6,6);  /* 调用 run，调用 run。 */
-        assert(wheel[0] == CONNECTOR_CRUISE_SPEED && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(wheel[0] == (PACE_ENABLE ? TRACK_REFERENCE_SPEED : CONNECTOR_CRUISE_SPEED) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         s_encoder_total[AT8236_CH_FL] += 10000;  /* s_encoder_total[AT8236_CH_FL]累加右侧增量。 */
         total_frame++; run(4, 6, 25);  /* 有效累计帧计数加一，调用 run。 */
-        assert(wheel[0] == CONNECTOR_FOLLOW_LIMIT && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(wheel[0] == (PACE_ENABLE ? TRACK_REFERENCE_SPEED : CONNECTOR_FOLLOW_LIMIT) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(5,6,5); assert(stage()==5); /* 左侧分簇不能提前进入半速小圈 */
         run(2,6,20); assert(stage()==5 && wheel[1]>wheel[0]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(4,6,20);  /* 调用 run。 */
@@ -1525,5 +1569,6 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
     return 0;  /* 返回0。 */
 }
 
+#endif
 void oled_show_encoder_jump(uint32_t a,uint32_t b,uint32_t c,uint32_t d) { (void)a;(void)b;(void)c;(void)d; }  /* 接口用途：更新显示 oled_show_encoder_jump。 */
 

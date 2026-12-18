@@ -275,6 +275,26 @@ void oled_show_status(const char *line1, const char *line2)  /* 接口用途：�
     set_line(1, line2);       /* 第二行：第 1 页，兼容 128x32/128x64 */
 }
 
+/* 发车到停车的时间保留百分之一秒，精度对应10 ms控制拍。
+ * D 是原里程计记录的前左轮累计轮程，转向时与赛道中心线长度有所不同。 */
+void oled_show_result(uint32_t elapsed_ms, uint32_t distance_mm, uint16_t gain_milli)
+{
+    char line[22], *p;  /* 屏幕一行有21个字符，末尾再留一个字符串结束符。 */
+    if (!s_oled_ready) return;  /* OLED 故障不影响锁定停车。 */
+    p = line; *p++ = 'T'; *p++ = '=';  /* T 表示本趟总时间。 */
+    p = append_num(p, elapsed_ms / 1000u);  /* 整秒数，超过一分钟也直接显示秒。 */
+    *p++ = '.';  /* 不使用浮点格式化，避免引入额外库。 */
+    *p++ = (char)('0' + elapsed_ms / 100u % 10u);  /* 十分位。 */
+    *p++ = (char)('0' + elapsed_ms / 10u % 10u);  /* 百分位。 */
+    *p++ = 's'; *p = 0; set_line(2, line);  /* 第三行示例 T=58.07s。 */
+    p = line; *p++ = 'D'; *p++ = '=';  /* D 表示轮缘走过的毫米数。 */
+    p = append_num(p, distance_mm);
+    *p++ = 'm'; *p++ = 'm';  /* D 以毫米计，含转向时前左轮的行程。 */
+    *p++ = ' '; *p++ = 'G'; *p++ = '=';  /* G=0 表示没有得到有效标定，程序沿用原速度。 */
+    p = append_num(p, gain_milli > 9999u ? 9999u : gain_milli);  /* 预留四位，最大行长21。 */
+    *p = 0; set_line(3, line);
+}
+
 void oled_show_avoid_fault(const char *reason, uint32_t stage,
     uint32_t queries, uint32_t frames, uint32_t bytes, uint32_t errors,
     int16_t left, int16_t right)  /* 接口用途：更新显示 oled_show_avoid_fault。 */
