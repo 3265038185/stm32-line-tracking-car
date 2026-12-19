@@ -87,6 +87,8 @@ static uint32_t pace_ratio(pace_mode_t mode)
     case PACE_STRAIGHT:
     case PACE_CONNECTOR: return PACE_CRUISE_MM_S * 1000u / TRACK_REFERENCE_SPEED;
     case PACE_RING: return PACE_RING_MM_S * 1000u / BASE_SPEED_ALIGN;
+    /* 按圆弧基准换算切点速度，减轻接近分叉时先慢后快的落差。 */
+    case PACE_RING_LEAD: return PACE_FORK_MM_S * 1000u / BASE_SPEED_ALIGN;
     case PACE_SMALL_LOOP: return PACE_SMALL_MM_S * 1000u / SMALL_LOOP_SPEED;
     case PACE_BEND: return PACE_BEND_MM_S * 1000u / TRACK_REFERENCE_SPEED;
     case PACE_GUARD: return PACE_GUARD_FACTOR;
@@ -138,9 +140,15 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
     if (mean <= 0 || (!ring && mask == 4u && !diff && *left == *right)) return;
     if (ring) {
         /* 圆环上即使中央压线，下一段仍是圆弧，需保留由轮距和半径算出的差速。
-         * 当前排从左二回到中央、再扫向右二时，依次减小左转并允许小幅反向修正。 */
+         * 当前排从左二回到中央、再扫向右二时，逐步减小左转并允许小幅反向修正。
+         * R 取配置中的黑线半径。假设中排靠近车身转动中心，前排在其前方 L，中心轨迹半径
+         * 约为 sqrt(R²-L²)。用 R-L²/(2R) 的近似，320 mm 对应约298 mm。
+         * 预先带上这点差速，减少中央、空隙和内侧探头反复切换。 */
+        uint32_t radius = LOWER_RING_RADIUS_MM;
+        if (SENSOR_ROW_GAP_MM < radius)
+            radius -= SENSOR_ROW_GAP_MM * SENSOR_ROW_GAP_MM / (2u * radius);
         speed = BASE_SPEED_ALIGN;
-        wanted = (int16_t)(speed * AVOID_TRACK_MM / (2u * LOWER_RING_RADIUS_MM));
+        wanted = (int16_t)((speed * AVOID_TRACK_MM + radius) / (2u * radius));
         if (mask != 4u) wanted += sign * ((mask & 17u) ? 78 : (mask & 4u) ? 19 : 38);
     } else if (mask == 4u) {
         wanted = 0;  /* 已居中，迅速消除旧差速。 */
@@ -162,9 +170,14 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         wanted *= sign;
         speed = mean;
     }
-    if (wanted > diff + 24) diff += 24;
-    else if (wanted < diff - 24) diff -= 24;
-    else diff = wanted;
+    /* 同一条圆弧上，中央与左二来回交替时不能一拍就改变大半个转向量。
+     * 最外侧探头仍有原先的快速纠偏能力，其余路段不改。 */
+    {
+        int16_t step = ring && !(mask & 17u) ? 14 : 24;
+        if (wanted > diff + step) diff += step;
+        else if (wanted < diff - step) diff -= step;
+        else diff = wanted;
+    }
     *left = speed - diff; *right = speed + diff;  /* 恢复轮令，外侧增加的量等于内侧减少的量。 */
 }
 
@@ -181,7 +194,7 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
         p->start_tick = now;  /* 从第一条非零轮令开始计时，不包括上电自检。 */
         p->started = 1u;
     }
-    if (mode != PACE_GAP) p->gap_ticks = 0u;
+    if (mode != PACE_GAP && mode != PACE_RING_GAP) p->gap_ticks = 0u;
     else if (p->gap_ticks < 255u) p->gap_ticks++;  /* 几拍短间隙保持速度，更长空白交回原找线逻辑。 */
     if (PACE_ENABLE && !p->gain_milli && p->valid_motion &&
         (mode == PACE_STRAIGHT || mode == PACE_CONNECTOR) && peak > PACE_LEARN_COMMAND) {
@@ -194,12 +207,25 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
          * 避免每次原地转向都花太长时间爬过电机的低速死区。 */
         uint32_t step = mode == PACE_AVOID ? PACE_RISE_Q8 * 2u : PACE_RISE_Q8;
         uint32_t max_cmd = PACE_MAX_WHEEL_MM_S * 1000u / p->gain_milli;  /* 另限估计的轮缘速度。 */
-        if (mode == PACE_PASS) requested = old;
+        if (mode == PACE_PASS) {
+            requested = old;  /* 下十字直穿时不提速，也不重新学习轮速。 */
+            /* 直穿刚结束时，路段上限从205变成155。只在保护窗口内、两侧
+             * 均直行且有反馈时按上一拍实发速度分步收油，防止同时急刹。
+             * 新分叉、避障或丢线一旦接管，就不再使用这一小段过渡。 */
+            if (road == PACE_FORK_MM_S && left == right && p->left > 0 && p->left == p->right) {
+                uint32_t speed = (uint32_t)p->left * p->gain_milli / 1000u;
+                if (speed > road + PACE_RISE_MM_S && speed <= PACE_ROAD_MM_S)
+                    road = speed - PACE_RISE_MM_S;
+            }
+        }
         if (requested > PACE_MAX_Q8) requested = PACE_MAX_Q8;  /* 不能因小分母而无限增速。 */
         if (requested < ONE_Q8) requested = ONE_Q8;  /* 车速已达到目标时，保留原来的控制精度。 */
-        if (mode == PACE_GAP) {
+        if (mode == PACE_GAP || mode == PACE_RING_GAP) {
+            /* 两种空白共用同一计数，转入寻线时不能重获一轮宽限时间。
+             * 仅保留绕弧倍率，前排持续丢线仍由主程序减速、寻找和停车。 */
+            uint32_t hold_ms = mode == PACE_RING_GAP ? PACE_RING_GAP_MS : 40u;
             /* 上一拍正在收速时，全白不能让倍率跳回1。短空白保持，持续空白撤销增益。 */
-            requested = p->gap_ticks * CONTROL_PERIOD_MS <= 40u || old < ONE_Q8 ? old : ONE_Q8;
+            requested = p->gap_ticks * CONTROL_PERIOD_MS <= hold_ms || old < ONE_Q8 ? old : ONE_Q8;
         }
         if (mode == PACE_APPROACH) {
             /* 在触发左转前降低实际前进速度。只收油，不把低速转弯重新提快。 */
@@ -215,6 +241,21 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
             scale = old - PACE_FALL_Q8;  /* 危险停车由零轮令直接旁路，不延迟制动。 */
         if (max_cmd < limit) limit = max_cmd;
         if (limit < peak) limit = peak;  /* 不削弱原有转弯所需的单轮指令。 */
+        /* 入弯前先为外轮留出差速空间。否则单轮到顶会强制压低两侧倍率，
+         * 探头一回到中央又重新加速。只在有可信反馈的圆弧段使用。
+         * 预算小于实际轮令时仍按实际峰值限幅，不能丢掉急弯所需的轮速比。 */
+        if (mode == PACE_SMALL_LOOP) {
+            uint32_t budget = SMALL_LOOP_SPEED + SMALL_LOOP_INNER_DIFF;
+            /* 过 X 口时，两个轮子先一起从285收至228。每收回4个前进单位，
+             * 就多让出1个单位给后面的弯，避免在入口第一拍突然压低倍率。 */
+            if (left == right && left > SMALL_LOOP_SPEED)
+                budget -= (left - SMALL_LOOP_SPEED) / 4;
+            else if (left > 0 && right > 0 && left + right < 2 * SMALL_LOOP_SPEED)
+                budget = (left + right) / 2 + SMALL_LOOP_INNER_DIFF;  /* 斜入时只给当前前进量预留轮差。 */
+            if (peak < budget) peak = budget;
+        }
+        if (mode == PACE_RING && peak < BASE_SPEED_ALIGN + RING_RESERVE)
+            peak = BASE_SPEED_ALIGN + RING_RESERVE;
         if (peak * scale > limit * ONE_Q8) scale = limit * ONE_Q8 / peak;  /* 外轮到顶，两侧一起缩放，保持半径。 */
     }
     /* 断帧会撤销一切额外提速，但保留已经测出的限速值，防止快车反而加速。 */
@@ -224,7 +265,8 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
         uint32_t ceiling = road * 2000u * ONE_Q8 /
             ((uint32_t)(left + right) * p->gain_milli);
         if (p->valid_motion && left > 0 && right > 0 &&
-            (mode == PACE_STRAIGHT || mode == PACE_CONNECTOR || mode == PACE_BEND)) {
+            (mode == PACE_STRAIGHT || mode == PACE_CONNECTOR || mode == PACE_BEND ||
+             mode == PACE_RING || mode == PACE_RING_LEAD || mode == PACE_SMALL_LOOP)) {
             /* 只给向前的加速度设限。转向时允许两轮立即拉开差值，
              * 丢线或制动时也不必经过按时间慢慢降速的过程。 */
             int32_t before = p->left + p->right;
@@ -235,7 +277,8 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
         }
         if (scale > ceiling) scale = ceiling;
     }
-    if (PACE_ENABLE && p->gain_milli && (mode == PACE_BEND || mode == PACE_GAP)) {
+    if (PACE_ENABLE && p->gain_milli &&
+        (mode == PACE_BEND || mode == PACE_RING_LEAD || mode == PACE_GAP || mode == PACE_RING_GAP)) {
         /* 电机有延迟时，车头扫过中央后仍会沿原方向继续转。
          * 限制过大的角速度，减小左右来回扫线。稳态弧线的两轮比例不变。 */
         uint32_t difference = magnitude(right - left);

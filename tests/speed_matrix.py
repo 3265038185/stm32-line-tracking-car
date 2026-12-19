@@ -30,10 +30,11 @@ def run(case):
     time = re.search(r"\b(?:time|t)=([0-9.]+)", line)
     seconds = float(time[1]) if time else None
     # 计时只给完整通过起步、圆环、障碍、小圈、返程和停车的用例打分。
-    ok = result.returncode == 0 and seconds is not None
+    complete = result.returncode == 0 and seconds is not None
+    ok = complete
     if group in ("lap", "servo"):
-        ok = ok and seconds < 60.0
-    return group, " ".join(map(str, args)), ok, seconds, line
+        ok = complete and seconds < 60.0  # 保留一分钟目标，另外记录是否安全完成路线。
+    return group, " ".join(map(str, args)), ok, seconds, line, complete
 
 
 def main():
@@ -53,19 +54,23 @@ def main():
     # 保存所有原始结果，不能只报告成功样本。
     with (OUT / "pace_results.csv").open("w", newline="", encoding="utf-8-sig") as stream:
         writer = csv.writer(stream)
-        writer.writerow(("group", "arguments", "pass", "seconds", "diagnostic"))
+        writer.writerow(("group", "arguments", "pass", "seconds", "diagnostic", "complete"))
         writer.writerows(rows)
     for group in ("lap", "servo", "bend", "circle", "pair"):
         items = [r for r in rows if r[0] == group]
-        good = [r[3] for r in items if r[2]]
-        print(f"{group}: {len(good)}/{len(items)} passed", end="")
-        if good:
-            print(f"  min/median/max {min(good):.2f}/{median(good):.2f}/{max(good):.2f} s", end="")
+        arrived = [r[3] for r in items if r[5]]
+        passed = sum(r[2] for r in items)
+        print(f"{group}: {len(arrived)}/{len(items)} complete, {passed}/{len(items)} passed", end="")
+        if arrived:
+            print(f"  completed min/median/max {min(arrived):.2f}/{median(arrived):.2f}/{max(arrived):.2f} s", end="")
         print()
-    failures = [r for r in rows if not r[2]]
+    failures = [r for r in rows if not r[5]]  # 先报告路线故障，慢车计时不能把它们盖住。
+    over = [r for r in rows if r[5] and not r[2]]
     for case in failures[:8]:
-        print("FAIL", case, file=sys.stderr)
-    return int(bool(failures))
+        print("INCOMPLETE", case, file=sys.stderr)
+    if over:
+        print(f"TIME >= 60 s: {len(over)} completed laps. See Objects/pace_results.csv", file=sys.stderr)
+    return int(bool(failures or over))
 
 
 if __name__ == "__main__":

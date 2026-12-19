@@ -554,6 +554,16 @@ static int16_t ramp_wheel(int16_t current, int16_t goal, int8_t direction,
     return approach_command(current, goal, rise, fall);  /* 返回按每拍升降幅度向目标靠近。 */
 }
 
+/* 原始和滤波位图使用同一个分叉形状判据。左边有弧线、中央或右边有底边，
+ * 两者之间有白点。若左三点粘在一起，须有最近80 ms的中央单线记录。 */
+static uint8_t left_fork_shape(uint8_t bits, uint8_t center_age)
+{
+    uint8_t groups = bits & ~(bits << 1);  /* 每簇连续黑点只保留第一个。 */
+    return (bits & 3u) && (bits & 28u) &&
+           ((groups & (groups - 1u)) ||
+            ((bits & 7u) == 7u && !(bits & 16u) && center_age < 8u));
+}
+
 /* 入环和出环共用同一分叉证据：当前仍见左支，最近五拍三次分叉，
  * 或连续两拍分叉。调用者各自决定在哪个路线阶段开始投票。 */
 static uint8_t ring_fork_seen(uint8_t *history, uint8_t split, uint8_t front)  /* 接口用途：结合前排线形历史辨别圆环分叉。 */
@@ -702,6 +712,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         (front_sample_now == 31u || lower_black_tick == g_control_ticks);  /* 只接受从中央窄线进入的短脉冲。 */
     static uint8_t approach_ticks;  /* 跨调用保留接近拍数。 */
     uint8_t hold_return = 0, return_ready = 0;  /* 计算并保存返程过横线时保持航向。 */
+    uint8_t fork_preview = 0;  /* 只平滑轮速，不改变分叉计票或路线阶段。 */
     pace_mode_t pace_mode = PACE_STANDARD;  /* 每拍默认原速，路线和反馈都可信时才提速。 */
     static uint8_t approach_object, object_age;  /* 保持正前方最近的测距，避免回波之间反复加速。 */
     int16_t echo;  /* 声明前方回波距离。 */
@@ -1064,11 +1075,13 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     groups = mask & ~(mask << 1);  /* 左移到对应位再参与计算，写入各簇黑线的起始位。 */
     single_line = groups && !(groups & (groups - 1u)) &&
                   !(mask & (mask << 1) & (mask << 2));  /* 左移到对应位再参与计算，写入单簇窄线标志。 */
-    /* 左边有弧线、中央或右边有底边，两者之间有白点。
-     * 切点粘连时允许左三点连续黑，但须有最近80ms的前排居中证据。 */
-    split_left = (mask & 3u) && (mask & 0x1cu) &&
-                 ((groups & (groups - 1u)) ||
-                  ((mask & 7u) == 7u && !(mask & 0x10u) && front_center_age < 8u));  /* 计算并保存split_left。 */
+    split_left = left_fork_shape(mask, front_center_age);  /* 只有多数滤波后的读数可以投票。 */
+    /* 原始读数通常比多数滤波早一拍。第一处分叉预收油，跨过后方干扰线
+     * 才预收出岛差速。单拍信号只影响轮速，不能提前选择出口。 */
+    if (((route == LOWER_FIRST && crossing_armed && !exit_guard && !crossing) ||
+         (route == LOWER_OUT && loop_exit_armed && fork_phase == WAIT_FRONT_FORK)) &&
+        left_fork_shape(front_sample_now, front_center_age))
+        fork_preview = split_left ? 2u : 1u;
     /* 从地图左向右，圆的两个切点都在车身左侧。第一个沿底边走，
      * 等侧线真正释放才开放第二个入口，不能把同一片黑线数两次。 */
     if (route == LOWER_FIRST && crossing_armed && !exit_guard && !crossing) {  /* 所列条件同时成立时。 */
@@ -1560,7 +1573,12 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 steer = lower_exit_steer;  /* 设置左右轮半差速，取值为下环出口转向量。 */
             }
             direct_steer = 1;  /* 将direct_steer置为1。 */
-            base = crossing ? LOOP_ALIGN_SPEED : BASE_SPEED_ALIGN;  /* 设置左右轮平均速度目标，取值为按条件选择两个候选值之一。 */
+            base = crossing ? LOOP_ALIGN_SPEED : BASE_SPEED_ALIGN;  /* 先以低速穿过切点，离开时再逐拍提速。 */
+            /* 车头已经沿出口直线、两排同时居中时，平稳衔接下一段。
+             * 侧线干扰、无中央线或开始寻线时仍用原来的低速。 */
+            if (crossing && !exit_seek_ticks && physical_mask == 4u && front_sample_now == 4u &&
+                mid_valid && abs_i16(mid_error) <= 50 && !obstacle_nearby && !approach_object)
+                base = BASE_SPEED_ALIGN;  /* 两排都已对正，可以提前用离开切点的速度。 */
             /* 双排连续对正即可边验证离开切点边提速。 */
             if (leaving_loop && exit_centered && !obstacle_nearby)  /* 所列条件同时成立时。 */
                 base += (exit_centered < 20u ? exit_centered : 20u) * 4;  /* 左右轮平均速度目标累加右侧增量。 */
@@ -1599,10 +1617,18 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             }
         } else if (crossing) {  /* 前面分支未命中，正在穿越交点非零时。 */
             if (route == UPPER_OUT || route == RETURN_X) {  /* 任一条件成立时。 */
-                /* X 口先消除旧转向，再保持等速。分开控制前进量和轮差，
-                 * 避免下发从高速突然掉到低速、下一拍又突然加速的轮令。 */
-                output_left = approach_command(previous_left, SMALL_LOOP_SPEED, 30, 30);  /* 按每拍升降幅度向目标靠近，写入左轮输出指令。 */
-                output_right = approach_command(previous_right, SMALL_LOOP_SPEED, 30, 30);  /* 按每拍升降幅度向目标靠近，写入右轮输出指令。 */
+                /* 中央直行时将285到228的变化分到六拍。轻微斜入时每拍收20，
+                 * 能在入口识别的前六拍拉齐两轮。偏差大或出口急需回正时仍用30。 */
+                int16_t change = 30;
+                if (previous_left >= SMALL_LOOP_SPEED && previous_right >= SMALL_LOOP_SPEED &&
+                    abs_i16(previous_left - previous_right) <= 20)
+                    change = 10;
+                else if (route == UPPER_OUT &&
+                         abs_i16(previous_left - SMALL_LOOP_SPEED) <= 6 * CROSS_TURN_STEP &&
+                         abs_i16(previous_right - SMALL_LOOP_SPEED) <= 6 * CROSS_TURN_STEP)
+                    change = CROSS_TURN_STEP;
+                output_left = approach_command(previous_left, SMALL_LOOP_SPEED, change, change);  /* 按每拍升降幅度向目标靠近，写入左轮输出指令。 */
+                output_right = approach_command(previous_right, SMALL_LOOP_SPEED, change, change);  /* 按每拍升降幅度向目标靠近，写入右轮输出指令。 */
                 base = (output_left + output_right) / 2;  /* 计算并保存左右轮平均速度目标。 */
                 steer = (output_right - output_left) / 2;  /* 计算并保存左右轮半差速。 */
                 gap_memory_valid = straight_votes = 0;  /* 计算并保存gap_memory_valid。 */
@@ -2026,7 +2052,11 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         base = BASE_SPEED_ALIGN;  /* 设置左右轮平均速度目标，取值为BASE_SPEED_ALIGN。 */
         if (!direct_steer || steer < arc_trim) steer = arc_trim;  /* 任一条件成立时，设置左右轮半差速，取值为arc_trim。 */
         direct_steer = 1;  /* 将direct_steer置为1。 */
-        hold_output = gap_memory_valid = rolling_loop = 0;  /* 计算并保存保持标志输出。 */
+        hold_output = rolling_loop = 0;
+        /* 已允许找出口但仍是中央单线时，不要无故擦掉上一拍的跟弧记忆。
+         * 真正出现路口或干扰时仍禁止拿原差速盲走。 */
+        if (fork_phase != WAIT_REAR_FORK || ring_noise_hold || !single_line)
+            gap_memory_valid = 0;  /* 后方干扰线和确认切点附近均不沿用旧弧度。 */
     }
     if (stop) {  /* 停轮请求非零时。 */
         straight_votes = 0;  /* 清零或复位直道提速票数。 */
@@ -2036,8 +2066,9 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         steer = 0;  /* 清零或复位左右轮半差速。 */
         if (fault || state == RUN_FINISH) signal_led_on();  /* 任一条件成立时，点亮低电平有效的指示灯。 */
     } else if (!crossing && !leaving_loop && !physical_mask && gap_memory_valid &&
-               (g_control_ticks - gap_line_tick) * CONTROL_PERIOD_MS <= 200u) {  /* 前面分支未命中，所列条件同时成立时。 */
-        /* output_left/right 就是上一拍实际发送的轮令。 */
+               (g_control_ticks - gap_line_tick) * CONTROL_PERIOD_MS <=
+                   (route == LOWER_OUT && loop_exit_armed ? 40u : 200u)) {  /* 前面分支未命中，所列条件同时成立时。 */
+        /* 沿用上一拍倍率换算前的轮令。pace_drive 会按间隙长度保持或逐步收回倍率。 */
         base = (output_left + output_right) / 2;  /* 计算并保存左右轮平均速度目标。 */
         steer = (output_right - output_left) / 2;  /* 计算并保存左右轮半差速。 */
     } else {  /* 前面分支未命中。 */
@@ -2211,12 +2242,17 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 } else {  /* 前面分支未命中。 */
                     int16_t side = (physical_mask & 3u) ? 1 : -1;  /* 按条件选择两个候选值之一，写入侧向。 */
                     int16_t demand = (physical_mask & 17u) ? 200 :  /* 按条件选择两个候选值之一，写入demand。 */
-                                     (physical_mask & 4u) ? 76 : 128;  /* 看中央探头是否见黑来选定修正量。 */
+                                     (physical_mask & 4u) ? 76 : SMALL_LOOP_INNER_DIFF;  /* 看中央探头是否见黑来选定修正量。 */
                     if (side * diff > demand) demand += (side * diff - demand) / 4;  /* 求出判断式，非零才执行分支，demand累加右侧增量。 */
                     diff = side * demand;  /* 计算并保存半轮差。 */
                 }
             }
-            diff = approach_command(old, diff, CROSS_TURN_STEP, CROSS_TURN_STEP);  /* 按每拍升降幅度向目标靠近，写入半轮差。 */
+            /* 只细化同侧内探头与回中的变化，急弯和换向仍要有足够响应。 */
+            {
+                int16_t step = single_line && !(physical_mask & 17u) && old * diff >= 0 ?
+                               SMALL_LOOP_FINE_STEP : CROSS_TURN_STEP;
+                diff = approach_command(old, diff, step, step);  /* 只限制半差速的变化量，保留最终纠偏能力。 */
+            }
             if (diff > limit) diff = limit;  /* 半轮差超过上限时，设置半轮差，取值为上限。 */
             if (diff < -limit) diff = -limit;  /* 求出判断式，非零才执行分支，计算并保存半轮差。 */
             base = SMALL_LOOP_SPEED;  /* 设置左右轮平均速度目标，取值为SMALL_LOOP_SPEED。 */
@@ -2322,12 +2358,15 @@ publish_wheels:
         output_left = mean - diff;  /* 计算并保存左轮输出指令。 */
         output_right = mean + diff;  /* 计算并保存右轮输出指令。 */
     }
-    /* 把高速弯道的轮令交给同一个限速器处理。仅接管已标定的单条窄线。
-     * 下环只在稳定跟弧时引入几何差速。分叉、上方小圈与故障停车仍用各自逻辑。 */
+    /* 仅在已标定的单条窄线上修正差速。稳定跟弧时，滤波结果仍可信，
+     * 原始位图短暂全白或仅在中间相邻探头切换，也可继续一拍。
+     * 最外侧见线、左右内侧同时见线或出口已开放时，仍要求两次读数一致。 */
     if (PACE_ENABLE && g_car.pace.gain_milli && g_car.pace.valid_motion &&
         !stop && !fault && !crossing && !leaving_loop && !loop_tail && !wide &&
         !rejoining && !missing && !hold_output && !filter_old_entry && !fork &&
-        single_line && physical_mask == front_sample_now &&
+        single_line && (physical_mask == front_sample_now ||
+            (route == LOWER_OUT && !loop_exit_armed && !(front_sample_now & 17u) &&
+             (front_sample_now & 10u) != 10u)) &&
         (route == START_X || route == UPPER_IN || route == RETURN_X ||
          (route == LOWER_OUT && fork_phase == WAIT_REAR_FORK && !ring_noise_hold)) &&
         (!corner || !branch_lock)) {
@@ -2344,12 +2383,16 @@ publish_wheels:
         else if (obstacle_nearby || rejoining || approach_object || route == FINISH_BLOCK)
             pace_mode = PACE_GUARD;  /* 接近障碍或刚回原道时退出直道提速。 */
         else if (!sampled_mask || missing || hold_output)
-            pace_mode = PACE_GAP;  /* 空白区不允许继续提速。 */
+            pace_mode = route == LOWER_OUT && !loop_exit_armed && gap_memory_valid &&
+                        !corner && !wide && !ring_noise_hold && fork_phase == WAIT_REAR_FORK &&
+                        output_left > 0 && output_right > 0 ? PACE_RING_GAP : PACE_GAP;  /* 空白区不允许继续提速。 */
         else if (route == LOWER_FIRST && (crossing || exit_guard) && output_left == output_right)
             pace_mode = PACE_PASS;  /* 第一个下十字等速直穿，宽黑区不重新学习轮速。 */
         else if (route == LOWER_OUT && loop_exit_armed && !corner && !ring_noise_hold &&
                  fork_phase == WAIT_REAR_FORK && single_line && !fork && !wide)
-            pace_mode = near_lower_tangent ? PACE_BEND : PACE_RING;  /* 单线段保持弧速，切点附近逐步收速。 */
+            pace_mode = near_lower_tangent ? PACE_RING_LEAD : PACE_RING;  /* 单线段保持弧速，切点附近逐步收速。 */
+        else if (crossing && (route == UPPER_OUT || route == RETURN_X))
+            pace_mode = PACE_SMALL_LOOP;  /* 直穿小圈交点时就分配外轮余量，避免交叉解锁时再换一档。 */
         else if (crossing || leaving_loop || filter_old_entry || exit_guard || wide ||
                  route == LOWER_CLEAR || route == LOWER_IN || (corner && branch_lock) ||
                  (route == LOWER_OUT && loop_exit_armed) ||
@@ -2370,10 +2413,19 @@ publish_wheels:
         (route == LOWER_OUT && g_control_ticks - lower_entry_tick < LOWER_COMMIT_TICKS))
         g_car.pace.road_limit = PACE_ENTRY_MM_S;
     else if (route == LOWER_FIRST && !crossing)
-        g_car.pace.road_limit = PACE_FORK_MM_S;
+        g_car.pace.road_limit = PACE_FORK_MM_S -
+            (PACE_FORK_MM_S - PACE_ENTRY_MM_S) * fork_preview / 3u;
     else if (route == START_X || route == LOWER_FIRST || route == UPPER_IN)
         g_car.pace.road_limit = PACE_ROAD_MM_S;
     pace_drive(&g_car.pace, g_control_ticks, pace_mode, output_left, output_right);  /* 共同缩放两侧，保存实际指令。 */
+    /* 真正出口的原始、滤波分叉依次出现时，先收回1/3、2/3左转量。
+     * 两轮合计不变。确认切点后仍由原来的 tangent_guard 立即直穿。 */
+    if (route == LOWER_OUT && fork_preview && !obstacle_nearby && !approach_object &&
+        !rejoining && !stop && !fault && g_car.pace.left > 0 && g_car.pace.right > g_car.pace.left) {
+        int16_t release = (g_car.pace.right - g_car.pace.left) * fork_preview / 6;
+        g_car.pace.left += release;   /* 内侧少刹一点。 */
+        g_car.pace.right -= release;  /* 外侧同步收油，车身平均指令不变。 */
+    }
     send_wheel_command(g_car.pace.left, g_car.pace.right);  /* 串口输出换算后的速度。 */
     if (ring_event && !fault && state != RUN_FINISH) oled_show_ring(ring_event);  /* 所列条件同时成立时，提交当前路线阶段。 */
     /* L/R报告实际限幅和平滑后的命令，而非限幅前的理论值。 */

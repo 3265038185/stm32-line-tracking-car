@@ -196,6 +196,10 @@
 #define PACE_BEND_MM_S         285u    /* 弯道差速按原基准换算，左右轮均值仍受统一上限保护。 */
 #define PACE_RING_MM_S         205u    /* 下环稳定弧段以原基准130为参考。 */
 #define PACE_SMALL_MM_S        230u    /* 交叉小圈不沿用长直道的倍率。 */
+#define PACE_RING_GAP_MS       140u    /* 稳定跟弧扫过探头间隙时，最多沿用原倍率14拍。 */
+#define RING_RESERVE            71u    /* 圆弧半差速33，左二单独见线时再加38，先给外轮留足位置。 */
+#define SMALL_LOOP_INNER_DIFF  128     /* 内侧探头的目标半差速，进入小圈前给外轮预留同等余量。 */
+#define SMALL_LOOP_FINE_STEP    14     /* 中间三路提供细调，最外侧仍用 CROSS_TURN_STEP。 */
 #define PACE_APPROACH_CM        36u    /* 近障确认前留出减速区，仍沿线修正方向。 */
 #define PACE_APPROACH_MM_S     155u    /* 近障直行的目标速度上限。 */
 #define PACE_GUARD_FACTOR      850u    /* 入口、出口和接近障碍物时每单位指令约0.85 mm/s。 */

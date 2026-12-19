@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include "../User/pace.h"
 #include "../User/car_config.h"
 
@@ -76,11 +77,92 @@ static void short_straight(void)
         assert(p.scale_q8<=previous);  /* 探头落在缝隙时不抢油。 */
     }
 }
+/* 这些检查针对驱动板收到的指令变化，不把仿真的轮速换算系数当成实车测量值。 */
+static void circle_continuity(void)
+{
+    pace_t p = {0};
+    unsigned t = 0, i;
+    int before, old, left, right;
+    int16_t l, r;
+    p.valid_motion = 1;
+    p.gain_milli = 320;  /* 慢车容易让外轮达到驱动板上限。 */
+    for (i=0; i<120; ++i)
+        pace_drive(&p,t++,PACE_RING,97,163);
+    assert(p.scale_q8>256 && p.right<=DRIVER_COMMAND_LIMIT);
+    before = p.scale_q8;
+    for (i=0; i<PACE_RING_GAP_MS/CONTROL_PERIOD_MS; ++i) {
+        pace_drive(&p,t++,PACE_RING_GAP,97,163);
+        assert(p.scale_q8==before);  /* 短暂走过相邻探头的间隙时不反复收油、提速。 */
+    }
+    pace_drive(&p,t++,PACE_RING_GAP,97,163);
+    assert(p.scale_q8<before);  /* 长时间空白必须降速。 */
+    before = p.scale_q8;
+    pace_drive(&p,t++,PACE_GAP,97,163);
+    assert(p.scale_q8<before);  /* 切回普通丢线时不可重新获得宽限期。 */
+    pace_drive(&p,t++,PACE_STANDARD,0,0);
+    assert(!p.left && !p.right);  /* 任何时候都能立即停轮。 */
+
+    l=97; r=163;
+    pace_bend(&p,2,1,l,r,&l,&r);
+    assert(l+r==260 && r>163 && r<=177);  /* 内侧缓慢增大差速。 */
+    old = r;
+    pace_bend(&p,1,1,l,r,&l,&r);
+    assert(r-old==24);  /* 外侧探头仍能迅速纠偏。 */
+    for (i=0; i<120; ++i)
+        pace_drive(&p,t++,PACE_SMALL_LOOP,228,228);
+    before = p.left+p.right;
+    for (i=0; i<=SMALL_LOOP_INNER_DIFF; i+=SMALL_LOOP_FINE_STEP) {
+        left=p.left; right=p.right;
+        pace_drive(&p,t++,PACE_SMALL_LOOP,228+i,228-i);
+        assert(p.left<=DRIVER_COMMAND_LIMIT && p.right>0);
+        assert(abs(p.left-left)<=50 && abs(p.right-right)<=50);
+        assert(abs(p.left+p.right-before)<=2);  /* 细纠偏时两轮此增彼减，车身前进量近似不变。 */
+    }
+    /* 仿真里左二持续见黑后，轮令为157、273，进入 X 口时应逐拍回正。
+     * 旧的外轮预算会把792骤降到651，这里检验斜入和镜像的单拍变化。 */
+    for (i=0; i<2; ++i) {
+        p.scale_q8=743;
+        left=p.left=i ? 792 : 455;
+        right=p.right=i ? 455 : 792;
+        pace_drive(&p,t++,PACE_SMALL_LOOP,i ? 253 : 177,i ? 177 : 253);
+        assert(abs(p.left-left)<=90 && abs(p.right-right)<=90);
+        assert(abs(p.left-p.right)<abs(left-right));  /* 斜穿时差速应当收小。 */
+    }
+    p.valid_motion = 0;
+    pace_drive(&p,t++,PACE_SMALL_LOOP,356,100);
+    assert(p.left==356 && p.right==100);  /* 失去可信编码器反馈，立即撤回额外倍率。 */
+}
+
+/* 直穿第一个十字后逐步收速。遇到下一处分叉要服从新的硬上限。 */
+static void pass_transition(void)
+{
+    pace_t p = {0};
+    unsigned t;
+    p.gain_milli=320; p.valid_motion=1;
+    for (t=0; t<100; ++t) {
+        p.road_limit=PACE_ROAD_MM_S;
+        pace_drive(&p,t,PACE_STRAIGHT,285,285);
+    }
+    assert(p.left>630);
+    for (; t<112; ++t) {
+        int before=p.left;
+        p.road_limit=PACE_FORK_MM_S;
+        pace_drive(&p,t,PACE_PASS,285,285);
+        assert(p.left==p.right && p.left<=before && before-p.left<=21);
+    }
+    assert(p.left*p.gain_milli<=PACE_FORK_MM_S*1000u);
+    p.road_limit=PACE_ENTRY_MM_S;
+    pace_drive(&p,t,PACE_PASS,285,285);
+    assert(p.left*p.gain_milli<=PACE_ENTRY_MM_S*1000u);
+}
+
 int main(void)
 {
     pace_t p = {0};
     unsigned i;
     short_straight();
+    pass_transition();
+    circle_continuity();
     for (i=0; i<2; ++i) {
         pace_t test = {0};
         int16_t l=285, r=285;
@@ -102,6 +184,6 @@ int main(void)
     assert(60u==pace_elapsed_ms(&p,0));
     assert(60000u==pace_elapsed_ms(&p,5994u));  /* 系统节拍回绕仍正确计时。 */
     assert(p.left && p.right); /* 计时达到一分钟不得伪造到达终点。 */
-    puts("PASS speed calibration, bounds, stale feedback, wrap and emergency stop");
+    puts("PASS speed calibration, circle transitions, bounds, stale feedback, wrap and emergency stop");
     return 0;
 }

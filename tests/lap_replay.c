@@ -14,6 +14,23 @@ static double max_speed, closest = 1e6;
 static unsigned phase_ticks[10];
 static double x, y, angle;
 
+/* 只观察驱动板收到的轮令，不把这些数写回控制器。每段位置按 line_at 和
+ * short_x 的赛道坐标固定，防止不同版本的阶段切换时刻不同而遗漏跳变。 */
+static int peak_steps[4];
+static void watch_commands(double s)
+{
+    static int previous[2];
+    static const int bounds[4][2]={{805,1280},{2700,3400},{6500,6850},{7760,8100}};
+    int i,side;
+    for (side=0; side<2; ++side) {
+        int step=abs(wheel[side]-previous[side]);  /* 相邻两个10 ms控制拍的单侧指令差。 */
+        for (i=0; i<4; ++i)
+            if (s>=bounds[i][0] && s<bounds[i][1] && step>peak_steps[i])
+                peak_steps[i]=step;
+        previous[side]=wheel[side];  /* 也保留观察区之外的上一拍，才不会漏掉入口第一拍。 */
+    }
+}
+
 static void sample_encoders(double dl, double dr)
 {
     double k = (double)ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;
@@ -161,6 +178,7 @@ int main(int argc, char **argv)
         if (!in && s>=6622) {short_x(28,7); in=1;}  /* 各给3 ms短脉冲，试验入口锁存。 */
         else if (!out && s>=7972) {short_x(7,28); out=1;}  /* 出口的左到右扫描。 */
         else run(front,mid,1);
+        watch_commands(s);
         if (!started && (wheel[0] || wheel[1])) { started=1; start_at=g_control_ticks; }
         if (started) phase_ticks[g_car.avoid.state!=AVOID_NORMAL ? 9 : stage()]++;
         if (trace && (last_stage!=stage() || last_avoid!=g_car.avoid.state || tick%100==0 ||
@@ -184,6 +202,8 @@ int main(int argc, char **argv)
            gain,period,lag,shift,(g_control_ticks-start_at)*h,s,max_speed,closest-85,
            stage(),g_car.avoid.state,g_car.avoid.completed,y,angle,message ? message : "-");
     for(tick=0;tick<10;tick++) printf(" %.2f",phase_ticks[tick]*h);
+    /* 从左到右依次为下环入口、下环出口、上方小圈入口和出口。 */
+    printf(" steps=%d,%d,%d,%d",peak_steps[0],peak_steps[1],peak_steps[2],peak_steps[3]);
     puts("");
     if (g_car.track.state!=RUN_FINISH || !done || !in || !out || !phase_ticks[4] ||
         g_car.avoid.completed != 1 || closest < 85 ||

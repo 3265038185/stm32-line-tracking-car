@@ -1074,8 +1074,20 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             run(15, 6, 3); run(14, 6, 1); run(30, 6, 3); run(4, 6, 90);  /* 调用 run，调用 run，调用 run，调用 run。 */
         }
         assert(stage() == 1);  /* 校验模拟结果，不满足条件时报告失败。 */
-        run(5, 6, 7); run(4, 6, 8); run(5, 6, 10);  /* 调用 run，调用 run，调用 run。 */
-        assert(stage() == 4);  /* 校验模拟结果，不满足条件时报告失败。 */
+        if (!strcmp(argv[1],"video-fork-ramp")) {
+            /* 第一处分叉前已限到155。左一和中央同时见线时，每拍只降一小步。
+             * 未接编码器的回放也要平滑，仍由原来的多数投票决定什么时候进下一段。 */
+            int previous = wheel[0];
+            for (i=0; i<3; ++i) {
+                run(5,6,1);
+                assert(wheel[0] == wheel[1] && wheel[0] < previous && previous-wheel[0] <= 14);
+                previous = wheel[0];
+            }
+            assert(previous >= (int)PACE_ENTRY_MM_S-1 && previous <= (int)PACE_ENTRY_MM_S);
+            run(5,6,4);  /* 补足7拍，只改变观察方式。 */
+        } else run(5,6,7);
+        run(4,6,8); run(5,6,10);
+        assert(stage() == 4);
         /* 在入圆保护时间内已走过清晰单线。随后单线之间夹有宽线，
          * 若要求3秒后再连续清晰300ms，本圈出口会一直不开放。 */
         run(4, 6, 180);  /* 调用 run。 */
@@ -1084,7 +1096,30 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(!strncmp(ring_label,"RING ARM",8));  /* 校验模拟结果，不满足条件时报告失败。 */
         run(5,0,4); /* 左一＋中央，和入环相同；中排空白，轮程未更新。 */
         assert(stage()==4 && !strncmp(ring_label,"RING ARM",8));  /* 校验模拟结果，不满足条件时报告失败。 */
-        advance_mm(SENSOR_ROW_GAP_MM/2u+1u); run(4,6,20); run(5,0,4);  /* 调用 advance_mm，调用 run，调用 run。 */
+        advance_mm(SENSOR_ROW_GAP_MM/2u+1u); run(4,6,20);
+        if (!strcmp(argv[1],"video-fork-ramp") || !strcmp(argv[1],"video-fork-noise")) {
+            int delta;
+            run(2,2,30);  /* 越过后方干扰线，在左弧上接近真正的切点。 */
+            if (!strcmp(argv[1],"video-fork-noise")) {
+                run(18,6,1);  /* 原始读数只闪一拍，不足以判定出口。 */
+                run(2,2,12);
+                assert(stage()==4 && !strncmp(ring_label,"RING ARM",8));
+            }
+            delta = wheel[1]-wheel[0];
+            assert(delta > 0);
+            for (i=0; i<3; ++i) {
+                int old_delta = delta;
+                run(18,6,1);  /* 左二与最右同时见线，原始、滤波、确认依次出现。 */
+                delta = wheel[1]-wheel[0];
+                assert(wheel[0]>0 && delta>=0 && delta<old_delta);
+                if (i<2) assert(delta>0 && !strncmp(ring_label,"RING ARM",8));
+            }
+            assert(delta==0);  /* 真正确认出口的当拍，旧左差速必须为零。 */
+            run(18,6,1);  /* 路线遥测每两拍更新一次。 */
+            assert(stage()==5 && !strncmp(ring_label,"RING OUT",8));
+            return 0;
+        }
+        run(5,0,4);
         assert(stage()==5 && !strncmp(ring_label,"RING OUT",8));  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 6, 80);  /* 调用 run。 */
         advance_mm(160); run(4,6,2);  /* 调用 advance_mm，调用 run。 */
@@ -1412,7 +1447,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             s_encoder_total[AT8236_CH_FR] += 2410u * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;  /* s_encoder_total[AT8236_CH_FR]累加右侧增量。 */
         } else if (!strcmp(argv[1], "outer-wheel-route"))  /* 前面分支未命中，检查括号内判据的反向结果。 */
             s_encoder_total[AT8236_CH_FR] -= 2410u * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;  /* s_encoder_total[AT8236_CH_FR]扣除右侧量。 */
-        else s_encoder_total[AT8236_CH_FL] += 1500u * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q; total_frame++;  /* 前面分支未命中，s_encoder_total[AT8236_CH_FL]累加右侧增量，有效累计帧计数加一。 */
+        else s_encoder_total[AT8236_CH_FL] += 1500u * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;
+        total_frame++;  /* 不论模拟哪一侧，都要通知控制器这是一帧新数据。 */
         run(4,6,8); run(20,6,8); run(14,6,8); assert(stage()==4);  /* 调用 run，调用 run，调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(16,6,20);  /* 调用 run。 */
         assert(stage()==4 && g_car.sensor.error==200 && !g_car.sensor.lost && wheel[0]>wheel[1]);  /* 校验模拟结果，不满足条件时报告失败。 */
