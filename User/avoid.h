@@ -43,6 +43,7 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     /* pose_l/r 是计算姿态时的上一对编码器读数；
      * last_seen_mm 记录上次前排见线的位置，verified_mm 和 paired_mm 分别累计前排、前中两排共同确认的行程。 */
     uint32_t pose_l, pose_r, last_seen_mm, verified_mm, paired_mm;  /* 声明pose_l、pose_r、上次已检测标志毫米、持续跟线确认距离、paired_mm。 */
+    float coast_r_mm;  /* S4由前进换到右转时，右轮还在正转的待核实距离。 */
     float clear_at_mm;  /* 距离右转安全位置还需沿原道前进的距离，单位毫米。 */
     float lateral_mm, heading_rad; /* 以入段直线为零，向左为正；只在避障期间积分 */
     /* 编码器行程先取绝对值，sign_l/r 用上一拍轮令的方向补回正负号。

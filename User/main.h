@@ -31,6 +31,17 @@
  * extern 表示 g_car 在别的 .c 文件中真正分配了存储空间。
  */
 
+/* 保留全程最大的单次轮令跳变，即使当时的轨迹已经被环形缓冲区覆盖也能查看。
+ * 这是软件指令的变化量，硬件是否真的达到目标还要看编码器。 */
+typedef struct {
+    uint32_t time_ms;          /* 距第一条非零轮令的时间。 */
+    uint16_t peak;             /* 左、右指令变化绝对值取较大者。 */
+    int16_t prior_l, prior_r;  /* 上一控制拍。 */
+    int16_t from_l, from_r;    /* 峰值出现前。 */
+    int16_t to_l, to_r;        /* 峰值出现后。 */
+    uint8_t route, avoid, front; /* 当时的路线编号、避障阶段和前排位图。 */
+} motion_record_t;
+
 /* 全局控制状态 */
 typedef struct {  /* 为一组相关字段或取值定义类型。 */
     /* g_car 集中保存模块状态。
@@ -41,6 +52,7 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     pace_t    pace;         /* 保存本次运行实测的轮速系数，复位后从原速重新标定。 */
     track_t   track;  /* 声明track。 */
     avoid_t   avoid;  /* 声明避障。 */
+    motion_record_t motion;  /* 上电清零，停车后可发 MOTION 查询。 */
     uint32_t  path_matches;  /* 本次上电找到有效前排历史的控制周期数 */
     uint32_t  path_resumed;  /* 上述周期中，经中排确认、采用转向前历史的次数 */
     uint32_t missed_ticks;  /* 主循环错过的10ms周期总数 */

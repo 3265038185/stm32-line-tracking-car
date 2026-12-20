@@ -156,10 +156,58 @@ static void pass_transition(void)
     assert(p.left*p.gain_milli<=PACE_ENTRY_MM_S*1000u);
 }
 
+/* 停止收到新帧时提前收回倍率。真正的停转或急停仍走单独的立即停车路径。 */
+static void feedback_transition(void)
+{
+    pace_t p={0};
+    uint32_t t;
+    int previous;
+    p.valid_motion=1; p.gain_milli=320; p.frame=1;
+    for (t=0; t<100; ++t) {
+        p.road_limit=PACE_ROAD_MM_S;
+        pace_drive(&p,t,PACE_STRAIGHT,285,285);
+    }
+    assert(p.left>630);
+    {
+        pace_t gap=p;
+        unsigned i;
+        for (i=0; i<PACE_GAP_BRIDGE_MS/CONTROL_PERIOD_MS; ++i) {
+            gap.road_limit=PACE_ROAD_MM_S;
+            pace_drive(&gap,t+i,PACE_LINE_GAP,285,285);
+            assert(gap.left==p.left && gap.right==p.right);  /* 只维持，不继续提速。 */
+        }
+        pace_drive(&gap,t+i,PACE_GAP,285,285);
+        assert(gap.left<p.left && gap.right<p.right);  /* 换模式也不能重新获得宽限。 */
+    }
+    p.sample_tick=100;
+    for (t=101; t<=125; ++t) {
+        previous=p.left;
+        pace_sample(&p,t,1,0,0);  /* 持续读到同一帧，不应每拍都刷新时间。 */
+        p.road_limit=PACE_ROAD_MM_S;
+        pace_drive(&p,t,PACE_STRAIGHT,285,285);
+        assert(previous>=p.left && previous-p.left<=55 && p.left==p.right);
+    }
+    assert(!p.valid_motion && p.left==285 && p.stale_events==1);
+    pace_drive(&p,t++,PACE_STANDARD,0,0);
+    pace_drive(&p,t++,PACE_AVOID,-105,105);
+    assert(p.left==-p.right && p.right>0 && p.right<=38);  /* 未恢复反馈也不能猛起步。 */
+    pace_drive(&p,t++,PACE_AVOID,0,0);
+    assert(!p.left && !p.right);
+
+    /* 短直线不够标定车速，但两帧同方向的数据已能分辨左右轮前进时的计数方向。 */
+    memset(&p,0,sizeof p);
+    p.steady=1;
+    pace_sample(&p,10,1,100,0u-100u);
+    assert(!p.forward_l && !p.forward_r);
+    pace_sample(&p,20,2,200,0u-200u);
+    assert(!p.gain_milli && p.forward_l==1 && p.forward_r==-1);
+}
+
 int main(void)
 {
     pace_t p = {0};
     unsigned i;
+    feedback_transition();
     short_straight();
     pass_transition();
     circle_continuity();

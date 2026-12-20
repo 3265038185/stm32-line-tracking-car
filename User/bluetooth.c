@@ -8,6 +8,7 @@
  *   KI=0      修改积分增益 Q8 原始值
  *   KD=80     修改微分增益 Q8 原始值
  *   GET       读取当前参数
+ *   MOTION    查询本次运行中最大的轮令变化及所在路段，不改变控制状态
  *   RESET     恢复 car_config.h 中的默认参数
  *
  * 实际增益 = Q8 原始值 / 256。例如 KP=180 时实际 Kp=0.703125。
@@ -131,6 +132,24 @@ static void bluetooth_command(char *cmd)  /* 接口用途：处理调试串口 b
     if (strcmp(cmd, "DUMP") == 0 || strcmp(cmd, "TRACE") == 0) {  /* 任一条件成立时。 */
         dump_requested = (cmd[0] == 'T') ? 2u : 1u;  /* 按条件选择两个候选值之一，写入dump_requested。 */
         return;  /* 结束本次调用，控制权交还调用者。 */
+    }
+    if (strcmp(cmd, "MOTION") == 0) {
+        /* 只按请求发送一行。正常行车仍用五列 FireWater 数据，不占用额外串口带宽。 */
+        const motion_record_t *m = &g_car.motion;
+        bluetooth_send_str("G="); bluetooth_send_num(g_car.pace.gain_milli);
+        bluetooth_send_str(" STEP="); bluetooth_send_num(m->peak);
+        bluetooth_send_str(" MS="); bluetooth_send_num(m->time_ms);
+        bluetooth_send_str(" R="); bluetooth_send_num(m->route);
+        bluetooth_send_str(" S="); bluetooth_send_num(m->avoid);
+        bluetooth_send_str(" F="); bluetooth_send_num(m->front);
+        bluetooth_send_str(" FROM="); bluetooth_send_signed(m->from_l);
+        bluetooth_send_str(","); bluetooth_send_signed(m->from_r);
+        bluetooth_send_str(" TO="); bluetooth_send_signed(m->to_l);
+        bluetooth_send_str(","); bluetooth_send_signed(m->to_r);
+        bluetooth_send_str(" STALE="); bluetooth_send_num(g_car.pace.stale_events);
+        bluetooth_send_str(" MISS="); bluetooth_send_num(g_car.missed_ticks);
+        bluetooth_send_str("\r\n");
+        return;
     }
     if (strcmp(cmd, "TIMING") == 0) {  /* 求出判断式，非零才执行分支。 */
         bluetooth_send_str("MAX_US="); bluetooth_send_num(g_car.max_control_us);  /* 追加串口文字，遇换行才提交整帧。 */

@@ -783,6 +783,87 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         bluetooth_command("TIMING");  /* 处理调试串口 bluetooth_command。 */
         while (!bluetooth_tx_empty()) tx_ready();  /* 条件为真就重复，条件失效后退出循环。 */
         assert(strstr(serial_output,"MAX_US=987 MISS=5 TX_DROP=1\r\n"));  /* 校验模拟结果，不满足条件时报告失败。 */
+    } else if (!strcmp(argv[1], "motion-report")) {
+        /* 停车和再次启动不应覆盖行车时记录的峰值。 */
+        memset(&g_car.motion,0,sizeof g_car.motion);
+        g_car.avoid.state=AVOID_PARALLEL;
+        record_motion(340,346,4,5);
+        record_motion(328,-328,2,5);
+        record_motion(0,0,0,5);
+        record_motion(900,900,4,5);
+        capture_serial=1;
+        bluetooth_command("MOTION");
+        while (!bluetooth_tx_empty()) tx_ready();
+        assert(strstr(serial_output," STEP=674 ") && strstr(serial_output," R=5 S=4 F=2 FROM=340,346 TO=328,-328 "));
+        assert(g_car.avoid.state==AVOID_PARALLEL && strstr(serial_output," STALE=0 MISS=0"));
+    } else if (!strcmp(argv[1], "near-limits")) {
+        /* 超声波由远到近，物理速度上限必须单调下降。 */
+        int cm;
+        assert(approach_speed_limit(PACE_APPROACH_CM+10u)==PACE_ROAD_MM_S);
+        assert(approach_speed_limit(PACE_APPROACH_CM)==PACE_APPROACH_MM_S);
+        assert(approach_speed_limit(OBSTACLE_STOP_CM)==PACE_CONFIRM_MM_S);
+        for (cm=60; cm>0; --cm)
+            assert(approach_speed_limit(cm-1)<=approach_speed_limit(cm));
+    } else if (!strcmp(argv[1], "s4-slew")) {
+        /* 由斜行进入回正，右轮应分拍跨过零点，同时保证最终转得动。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r,previous=110;
+        unsigned t;
+        avoid_init(&a); a.state=AVOID_PARALLEL; a.side_clear=1;
+        a.heading_rad=1.0f; a.progressed=a.encoder_tick=100; a.encoder_frame=total_frame;
+        a.last_l=a.last_r=previous;
+        for (t=101;t<=112;t++) {
+            a.moved_l=a.moved_r=t;
+            assert(avoid_step(&a,t,-1,1,&s,&l,&r) && a.state==AVOID_PARALLEL);
+            assert(l>0 && r<=previous && previous-r<=20);
+            previous=r;
+        }
+        assert(r<0);
+    } else if (!strcmp(argv[1], "s7-cancel-bias")) {
+        /* 中排无信号。中央单独见线时先延续回正，右二一旦出现就恢复正常右转。 */
+        avoid_t *a=&g_car.avoid;
+        a->state=AVOID_BACK; a->stripe_state=a->verifying=1;
+        a->signed_feedback=3; a->forward_l=a->forward_r=a->sign_l=a->sign_r=1;
+        a->heading_rad=-0.14f; a->lateral_mm=18.0f;
+        a->encoder_tick=a->progressed=a->entered=a->line_seen_tick=g_control_ticks;
+        a->encoder_frame=total_frame;
+        a->forward_counts=16u*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+        g_car.pace.valid_motion=1; g_car.pace.gain_milli=320;
+        g_car.pace.frame=total_frame; g_car.pace.sample_tick=g_control_ticks;
+        run(4,0,5);
+        assert(a->state==AVOID_NORMAL && a->completed==1 && wheel[1]>wheel[0]);
+        run(8,0,12);
+        assert(a->state==AVOID_NORMAL && wheel[0]>wheel[1] && wheel[1]>0);
+    } else if (!strcmp(argv[1], "s4-coast")) {
+        /* 右轮先因惯性向前80脉冲，再向后80脉冲，车头的净转角应该接近零。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_PARALLEL; a.side_clear=1;
+        a.heading_rad=1.0f; a.progressed=a.encoder_tick=100; a.encoder_frame=total_frame;
+        a.forward_l=a.forward_r=1; a.sign_l=1; a.sign_r=-1; a.signed_feedback=1;
+        s_encoder_total[AT8236_CH_FR]=80; ++total_frame;
+        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && a.coast_r_mm>0.0f && a.signed_feedback==1);
+        s_encoder_total[AT8236_CH_FR]=0; ++total_frame;
+        assert(avoid_step(&a,111,-1,1,&s,&l,&r) && a.signed_feedback==3);
+        assert(a.coast_r_mm==0.0f && fabsf(a.heading_rad-1.0f)<0.001f);
+    } else if (!strcmp(argv[1], "s7-early") || !strcmp(argv[1], "s7-gap") ||
+               !strcmp(argv[1], "s7-right") || !strcmp(argv[1], "s7-late-frame")) {
+        /* 前排中央、双轮前进量、方向与新鲜度要同时可信。中排始终没有信号。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_BACK; a.stripe_state=a.verifying=1;
+        a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+        a.heading_rad=-0.14f; a.lateral_mm=18.0f;
+        a.encoder_tick=a.progressed=a.entered=a.line_seen_tick=100; a.encoder_frame=total_frame;
+        mid_mask=mid_valid=0; sensor_select(&s,4);
+        a.confirm_from_gap=!strcmp(argv[1],"s7-gap");
+        a.forward_counts=14u*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && a.state==AVOID_BACK);
+        a.forward_counts=16u*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+        if (!strcmp(argv[1],"s7-right")) sensor_select(&s,8);
+        if (!strcmp(argv[1],"s7-late-frame")) a.encoder_tick=85;
+        if (!strcmp(argv[1],"s7-early")) {
+            assert(!avoid_step(&a,102,-1,1,&s,&l,&r) && a.completed==1 && a.handoff_guard);
+        } else {
+            assert(avoid_step(&a,102,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+        }
     } else if (!strcmp(argv[1], "serial-gain")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         capture_serial = 1;  /* 将capture_serial置为1。 */
         bluetooth_command("KP=-999999999999999");  /* 处理调试串口 bluetooth_command。 */

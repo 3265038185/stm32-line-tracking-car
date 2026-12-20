@@ -201,12 +201,16 @@
 #define SMALL_LOOP_INNER_DIFF  128     /* 内侧探头的目标半差速，进入小圈前给外轮预留同等余量。 */
 #define SMALL_LOOP_FINE_STEP    14     /* 中间三路提供细调，最外侧仍用 CROSS_TURN_STEP。 */
 #define PACE_APPROACH_CM        36u    /* 近障确认前留出减速区，仍沿线修正方向。 */
+#define PACE_CONFIRM_MM_S       65u    /* 进入障碍确认前的估计车速上限。 */
 #define PACE_APPROACH_MM_S     155u    /* 近障直行的目标速度上限。 */
 #define PACE_GUARD_FACTOR      850u    /* 入口、出口和接近障碍物时每单位指令约0.85 mm/s。 */
 #define PACE_AVOID_FACTOR     1000u    /* 绕障按保守的轮速换算，角度和行程仍由原有反馈确认。 */
 #define PACE_MAX_WHEEL_MM_S    520u    /* 单侧轮缘估计上限，不因追时间继续加速。 */
 #define PACE_GAIN_MIN          210u    /* 直行测得的增益太小可能是堵转或编码器参数有误。 */
 #define PACE_GAIN_MAX         1400u    /* 超过合理范围的计数变化不参与标定。 */
+#define PACE_GAP_BRIDGE_MS      80u    /* 普通窄线上短暂扫过两个探头之间的空隙，最多8拍保持原倍率。 */
+#define PACE_FEEDBACK_FADE_MS   70u    /* 接近回包超时前，用最后7拍撤回额外倍率。 */
+#define PACE_AVOID_RISE_MM_S    12u    /* 避障从静止启动时，估计轮缘速度每10 ms最多增加12 mm/s。 */
 #define PACE_STALE_MS          220u    /* 超过两个普通回包间隔没有反馈就退出提速。 */
 #define PACE_MAX_Q8           1472u    /* 仅慢底盘跟圆弧可能用到5.75倍，仍受单轮与车身上限约束。 */
 #define PACE_YAW_DIFF_MM_S      250u    /* 普通弯和短时找线的左右轮速差参考上限，150 mm轮距约1.67 rad/s。 */
@@ -292,9 +296,10 @@
 #define OBSTACLE_BRAKE_CM     10u   /* 已贴近障碍时，首次回波就停车确认 */
 #define AVOID_CONFIRM_SPEED   110   /* 等下一帧超声波时的前进指令，约一个70ms测距周期 */
 #define AVOID_AHEAD_CM        65u   /* 前方障碍的判定距离 */
-#define AVOID_PHASE_SETTLE_MS 200u  /* 绕障每段停稳时间 */
+#define AVOID_PHASE_SETTLE_MS 200u  /* 换向时等待新轮程的常规窗口，满足条件可提前结束。 */
 #define AVOID_ENCODER_TIMEOUT_MS 700u /* 编码器帧丢失容忍时间，原700ms */
 #define AVOID_GAP_LIMIT_CM    65u   /* 断线接近允许的盲走距离基准 */
+#define AVOID_GAP_SPEED       95    /* 断线靠近时的基础轮令，按已标定车速换算。 */
 #define AVOID_GAP_CONFIRM_TICKS 5u  /* 连续丢线多少拍才允许断线接近 */
 #define AVOID_TRACK_MM        150u  /* 两侧轮胎中心距；原地转向还受轮胎滑动影响 */
 #define AVOID_LEG_MIN_RAD     1.04720f /* 60度：回切时确保有足够朝向原道的分量 */
@@ -306,16 +311,16 @@
 #define AVOID_RETURN_EXTRA_MS (200u + AVOID_APPROACH_GRACE_MS)  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_MS。 */
 #define AVOID_BACK_TRIM_RAD 0.331613f /* 斜行补角由4度增加至19度，接线后立即结束 */
 #define AVOID_BACK_TRIM_MM 145u  /* 定义编译期常量或宏 AVOID_BACK_TRIM_MM。 */
-#define AVOID_BACK_LIMIT_MM 540u /* Upper bound for diagonal travel, not a handoff target. */
+#define AVOID_BACK_LIMIT_MM 540u /* 回线斜行的上限，达到后进入复核，不是要求直走的距离。 */
 #define AVOID_RETURN_EXTRA_SPEED 95  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_SPEED。 */
 #define AVOID_HANDOFF_MS 150u /* 已确认回线后的纠偏过渡 */
 #define AVOID_BACK_SPEED_INCREMENT 20 /* S7 向原线斜行及末段接近时的速度增量 */
 #define AVOID_LANE_MM          35u  /* 回线时底盘中心和前排相对原直线的容许横向误差 */
-#define AVOID_VERIFY_MM        45u  /* 两排均有居中证据时，前排沿单线至少走这么远 */
+#define AVOID_VERIFY_MM        45u  /* 回线行程基准，普通验证取约一半，严格满足提前交接条件时取三分之一。 */
 #define AVOID_OBJECT_MM        20u  /* 用户估测：沿行驶方向约20mm；横向宽约300mm */
 #define AVOID_SONAR_AHEAD_MM    5u  /* 用户估测：探头正面位于车身中心前约5mm */
 #define AVOID_HALF_BODY_MM    105u  /* 按原车尾余量估算的半车长，可按实测调整 */
-/* 侧区先见障碍，再测到有效远距离，且旁通行程足够才能回切。 */
+/* 平行行程足够后重新侧扫。仍有近障就继续让行，受最大旁通行程限制。 */
 #define AVOID_SIDE_PRESENT_CM  40u   /* 侧区有效回波 <=40cm 视为障碍仍在附近 */
 #define AVOID_RETURN_MARGIN_MM  72u    /* 越过障碍远端后，为斜向回切留出的前进分量。 */
 #define AVOID_BYPASS_HARD_EXTRA_MM 150u  /* 定义编译期常量或宏 AVOID_BYPASS_HARD_EXTRA_MM。 */
@@ -336,6 +341,7 @@
  */
 #define AVOID_REJOIN_MASK     0x03  /* 定义编译期常量或宏 AVOID_REJOIN_MASK。 */
 #define AVOID_SEEK_SCAN_TURN  90    /* 找线阶段原地扫线差速 */
+#define AVOID_REJOIN_EARLY_RAD   0.175f /* 已核实中央、位姿和双轮行程时，约10度内让普通循迹接手。 */
 #define AVOID_REJOIN_ALIGNED_RAD 0.070f /* 约4度，前后排相隔120 mm时横向差约8.4 mm。 */
 #define AVOID_REJOIN_HANDOFF_RAD 0.18f  /* 定义编译期常量或宏 AVOID_REJOIN_HANDOFF_RAD。 */
 #endif /* __CAR_CONFIG_H */
