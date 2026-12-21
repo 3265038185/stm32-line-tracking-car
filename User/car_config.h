@@ -171,7 +171,7 @@
 #define SMALL_LOOP_GAIN_PCT    150          /* Scale only the steering component. */
 #define CROSS_TURN_STEP        20           /* Wheel-command change per control tick. */
 #define LOOP_ALIGN_SPEED       100          /* 环岛和左上小圈对正，独立于下方直穿十字 */
-#define FINISH_RUN_MM          100u   /* 确认终点后的匀速直行距离，单位毫米 */
+#define FINISH_RUN_MM          100u   /* 确认终点后按两前轮平均行程定位的距离，单位毫米 */
 #define BASE_SPEED_CURVE       65           /* 普通圆弧外侧探头压线时的前进量 */
 #define ARC_INNER_MIN          80           /* 内轮持续滚动的试验目标，需带载标定 */
 /* 阅读常量先看单位：_MS 是毫秒，_MM 是毫米，_TICKS 是控制周期数。
@@ -183,43 +183,27 @@
 #define CENTER_APPROACH_STEER  43           /* 内侧探头已压线时的转向量，三倍后为129 */
 #define BASE_SPEED_ALIGN      130           /* 内侧探头压线或车头刚回中时的基础速度 */
 #define LOST_SEARCH_SPEED      50           /* 丢线前进目标0.05 */
-/* 丢线容忍周期数（10ms/周期）：短暂丢线保持转向并降速，持续丢线才停车 */
-/* 短赛道配速先修正普通弯和下环的差速，再做比例限幅，保留 PID 和终点定位参数。
- * 先看控制器输出，再看编码器实际响应。以下目标按65 mm轮径、2496计数/圈换算。
- * PACE_ENABLE 改成 0 可关闭提速，便于和原车对比。这里没有60秒强制停车逻辑。 */
-#define PACE_ENABLE              1u    /* 1 自动标定，0 保持原有的轮速控制。 */
-#define PACE_LEARN_COMMAND      220     /* 收到有效回包但还未测出轮速时，匀速标定用的直道轮令上限。 */
-#define PACE_ROAD_MM_S         205u    /* 普通直道与轻微偏航共用同一上限。 */
-#define PACE_FORK_MM_S         155u    /* 下十字过后预先收速，留时间区分两个分叉。 */
-#define PACE_ENTRY_MM_S        120u    /* 第一处分叉至真正入环的前进上限。 */
-#define PACE_CRUISE_MM_S       245u    /* 短赛道统一车身速度上限，不为起步或出岛直线另加冲刺档。 */
-#define PACE_BEND_MM_S         285u    /* 弯道差速按原基准换算，左右轮均值仍受统一上限保护。 */
-#define PACE_RING_MM_S         205u    /* 下环稳定弧段以原基准130为参考。 */
-#define PACE_SMALL_MM_S        230u    /* 交叉小圈不沿用长直道的倍率。 */
-#define PACE_RING_GAP_MS       140u    /* 稳定跟弧扫过探头间隙时，最多沿用原倍率14拍。 */
-#define RING_RESERVE            71u    /* 圆弧半差速33，左二单独见线时再加38，先给外轮留足位置。 */
-#define SMALL_LOOP_INNER_DIFF  128     /* 内侧探头的目标半差速，进入小圈前给外轮预留同等余量。 */
-#define SMALL_LOOP_FINE_STEP    14     /* 中间三路提供细调，最外侧仍用 CROSS_TURN_STEP。 */
-#define PACE_APPROACH_CM        36u    /* 近障确认前留出减速区，仍沿线修正方向。 */
-#define PACE_CONFIRM_MM_S       65u    /* 进入障碍确认前的估计车速上限。 */
-#define PACE_APPROACH_MM_S     155u    /* 近障直行的目标速度上限。 */
-#define PACE_GUARD_FACTOR      850u    /* 入口、出口和接近障碍物时每单位指令约0.85 mm/s。 */
-#define PACE_AVOID_FACTOR     1000u    /* 绕障按保守的轮速换算，角度和行程仍由原有反馈确认。 */
-#define PACE_MAX_WHEEL_MM_S    520u    /* 单侧轮缘估计上限，不因追时间继续加速。 */
-#define PACE_GAIN_MIN          210u    /* 直行测得的增益太小可能是堵转或编码器参数有误。 */
-#define PACE_GAIN_MAX         1400u    /* 超过合理范围的计数变化不参与标定。 */
-#define PACE_GAP_BRIDGE_MS      80u    /* 普通窄线上短暂扫过两个探头之间的空隙，最多8拍保持原倍率。 */
-#define PACE_FEEDBACK_FADE_MS   70u    /* 接近回包超时前，用最后7拍撤回额外倍率。 */
-#define PACE_AVOID_RISE_MM_S    12u    /* 避障从静止启动时，估计轮缘速度每10 ms最多增加12 mm/s。 */
-#define PACE_STALE_MS          220u    /* 超过两个普通回包间隔没有反馈就退出提速。 */
-#define PACE_MAX_Q8           1472u    /* 仅慢底盘跟圆弧可能用到5.75倍，仍受单轮与车身上限约束。 */
-#define PACE_YAW_DIFF_MM_S      250u    /* 普通弯和短时找线的左右轮速差参考上限，150 mm轮距约1.67 rad/s。 */
-#define PACE_RISE_MM_S            5u    /* 短直道每10 ms估算前进速度只增加5 mm/s，入弯减速不受限。 */
-#define PACE_AVOID_MAX_Q8     1024u    /* 避障最高倍率为4，转角接近目标时再收速。 */
-#define PACE_RISE_Q8            14u    /* 巡航每10 ms最多加14/256倍，低轮令绕障可加两倍步长。 */
-#define PACE_FALL_Q8            32u    /* 收速快于提速，停车不经过斜坡。 */
-#define DRIVER_COMMAND_LIMIT   (PACE_ENABLE ? 955 : 480) /* 电机串口的最终限幅，协议满量程1000。 */
-#define TRACK_SPEED_LIMIT     BASE_SPEED_STRAIGHT /* 包括加速后的外轮 */
+/* 低速版把车身前进量和转向量分开。下列“轮令”是驱动板命令的千分刻度，
+ * 不是毫米每秒。G是实测轮令转速度的换算系数乘1000，普通循迹只限速，不放大。 */
+#define PACE_LEARN_COMMAND     160u   /* 上电还未测出G，低速直行采集两前轮的脉冲。 */
+#define PACE_MEAN_COMMAND      228u   /* 各循迹路段共用的平均轮令上限，外轮可高于它。 */
+#define PACE_ROAD_MM_S         115u   /* 测出G后再限制车身估速，快底盘也不在短直道冲刺。 */
+#define PACE_FORK_MM_S         105u   /* 过下十字后为分叉识别留时间。 */
+#define PACE_ENTRY_MM_S         95u   /* 第一处分叉到真正入口的估速上限。 */
+#define PACE_APPROACH_CM        36u   /* 距障碍36厘米以内，同时约束轮令与估算速度。 */
+#define PACE_APPROACH_MM_S      95u   /* 36厘米处的估速上限。 */
+#define PACE_CONFIRM_MM_S       65u   /* 距离进入复核区时的估速上限。 */
+#define PACE_STEP_COMMAND        5u   /* 正常前进时，每10 ms平均轮令最多增加5。 */
+#define PACE_GAIN_MIN          210u   /* 标定值过小，可能是堵转或编码器参数有误。 */
+#define PACE_GAIN_MAX         1400u   /* 标定值过大，拒收异常样本。 */
+#define PACE_STALE_MS          220u   /* 超过两个正常回包间隔，停止使用过期运动反馈。 */
+#define PACE_AVOID_GAIN        500u   /* 仅对低增益底盘补偿避障低速死区，G达到500时不补偿。 */
+#define PACE_AVOID_MAX_Q8      342u   /* 避障补偿上限342/256，约1.34倍。 */
+#define PACE_AVOID_STEP         14u   /* 左绕或回线重新起步时，每拍单侧峰值最多增加14。 */
+#define SMALL_LOOP_INNER_DIFF  128    /* 交叉小圈内侧探头的半差速目标。 */
+#define SMALL_LOOP_FINE_STEP    14    /* 小圈跟弧时每拍的半差速变化上限。 */
+#define DRIVER_COMMAND_LIMIT   480    /* 恢复低速版的单轮绝对上限，AT8236 串口最终限幅。 */
+#define TRACK_SPEED_LIMIT     BASE_SPEED_STRAIGHT /* 保留差速转弯时的外轮余量 */
 #define CORNER_WHEEL_LIMIT    280           /* 锁定转弯时的单轮上限 */
 #define LINE_TURN_RAMP_PER_SEC 100u         /* 持续偏向同侧时，每秒增加的单侧轮速修正 */
 #define LINE_TURN_RAMP_MAX      40u         /* 最多额外加减40，防止窄线长期偏在两探头之间 */
@@ -259,7 +243,6 @@
 #define TURN_TIMEOUT_TICKS    (10000u / CONTROL_PERIOD_MS) /* 急转总时限10秒 */
 #define TURN_CENTER_CONFIRM   3u            /* B连续有效3个控制周期才退出转弯 */
 #define CONNECTOR_CRUISE_SPEED 370           /* 出下环到上交点连接段的巡航上限 */
-#define CONNECTOR_FAST_VOTES  15u           /* 长连接段两排连续居中150ms */
 #define OUTPUT_RAMP_ACCEL     6              /* 每拍最大加速量（原6） */
 #define OUTPUT_RAMP_DECEL     8              /* 每拍最大减速量（原8） */
 /* 转向方向符号：+1 或 -1，用于匹配"误差方向"与"实际转向" */

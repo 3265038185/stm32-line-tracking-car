@@ -86,6 +86,18 @@ void oled_show_avoid_fault(const char *reason, uint32_t stage, uint32_t q,
 }
 
 
+/* 不连续喂入有效脉冲的路线测试保持在标定限速。Q8与整数两步截断，
+ * 直走目标误差不超过一格，转弯时左右两侧各允许一格舍入。 */
+static int at_learning_limit(int value)
+{
+    return value <= (int)PACE_LEARN_COMMAND && value >= (int)PACE_LEARN_COMMAND-1;
+}
+/* 低速限幅同时缩小左右命令。把原有的转弯差速门槛按同一比例换算，
+ * 正反两侧都检查，不能用放慢整车换取实际转弯半径变大。 */
+static int steering_reached(int difference, int required)
+{
+    return difference > 0 && difference * 256 + 255 >= required * g_car.pace.scale_q8;
+}
 static int skip_finish_frame;  /* 跨调用保留skip_finish_frame。 */
 static void run(int front, int middle, unsigned ticks)  /* 接口用途：调用 run。 */
 {
@@ -316,13 +328,13 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             int sign=i?-1:1;  /* 计算并保存方向符号。 */
             run(i?16:1,6,30);  /* 调用 run。 */
             run(i?8:2,6,35);  /* 调用 run。 */
-            assert(sign*(wheel[1]-wheel[0])>=270 && wheel[0]>0 && wheel[1]>0);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(steering_reached(sign*(wheel[1]-wheel[0]),270) && wheel[0]>0 && wheel[1]>0);  /* 校验模拟结果，不满足条件时报告失败。 */
             run(i?12:6,6,18);  /* 调用 run。 */
-            assert(sign*(wheel[1]-wheel[0])>=180);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(steering_reached(sign*(wheel[1]-wheel[0]),180));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,6);  /* 调用 run。 */
             assert(sign*(wheel[1]-wheel[0])>40);  /* 校验模拟结果，不满足条件时报告失败。 */
             run(i?8:2,6,10);  /* 调用 run。 */
-            assert(sign*(wheel[1]-wheel[0])>100);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(steering_reached(sign*(wheel[1]-wheel[0]),101));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,80);  /* 调用 run。 */
             assert(wheel[0]==wheel[1] && wheel[0]>0);  /* 校验模拟结果，不满足条件时报告失败。 */
         }
@@ -844,6 +856,36 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         s_encoder_total[AT8236_CH_FR]=0; ++total_frame;
         assert(avoid_step(&a,111,-1,1,&s,&l,&r) && a.signed_feedback==3);
         assert(a.coast_r_mm==0.0f && fabsf(a.heading_rad-1.0f)<0.001f);
+    } else if (!strcmp(argv[1], "s7-wide-sweep") || !strcmp(argv[1], "s7-parallel-sweep") ||
+               !strcmp(argv[1], "s7-old-sweep") || !strcmp(argv[1], "s7-cross-sweep") ||
+               !strcmp(argv[1], "s7-near-sweep") || !strcmp(argv[1], "s7-split-sweep")) {
+        /* 斜穿原道时车头中心横向偏移 = 横向位置 + 120 * sin(-1.20)。
+         * 145 mm 时车头偏 33 mm，仍在原来的 35 mm 容差内。看到左二可以先回正。
+         * 149 mm 时车头偏 37 mm，最左探头偏 48 mm。这个位置只能用附加的
+         * 右侧→中央三路→左侧序列辅助回正。两种情况都不能直接宣布回线完成。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        int near_lane=!strcmp(argv[1],"s7-near-sweep");
+        int wide=!strcmp(argv[1],"s7-wide-sweep");
+        uint8_t middle=14u;
+        if (!strcmp(argv[1],"s7-parallel-sweep")) middle=4u;  /* 单独中央不能证明斜穿。 */
+        if (!strcmp(argv[1],"s7-cross-sweep")) middle=31u;  /* 全黑不能拼成斜穿序列。 */
+        if (!strcmp(argv[1],"s7-split-sweep")) middle=17u;  /* 两条分开的线也不行。 */
+        avoid_init(&a); a.state=AVOID_BACK;
+        a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+        a.heading_rad=-1.20f; a.lateral_mm=near_lane ? 145.0f : 149.0f;
+        a.encoder_tick=a.progressed=a.entered=100; a.encoder_frame=total_frame;
+        a.pose_l=a.pose_r=1100;
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=1100;
+        mid_mask=mid_valid=0;
+        sensor_select(&s,16);
+        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && !a.stripe_state && a.sweep_line_phase==1u);
+        sensor_select(&s,middle);
+        assert(avoid_step(&a,102,-1,1,&s,&l,&r) && a.stripe_state==near_lane && !a.completed);
+        if (wide) assert(a.sweep_line_phase==2u);
+        if (!strcmp(argv[1],"s7-old-sweep")) a.sweep_line_tick=60;  /* 模拟右侧信号已过期。 */
+        sensor_select(&s,1);
+        assert(avoid_step(&a,103,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+        assert(a.stripe_state==(wide || near_lane));
     } else if (!strcmp(argv[1], "s7-early") || !strcmp(argv[1], "s7-gap") ||
                !strcmp(argv[1], "s7-right") || !strcmp(argv[1], "s7-late-frame")) {
         /* 前排中央、双轮前进量、方向与新鲜度要同时可信。中排始终没有信号。 */
@@ -889,7 +931,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         run(4, 6, 100);  /* 调用 run。 */
         assert(!strcmp(serial_output, "CM=103 STATE=0 DONE=0\r\n"
             "CM=25 STATE=0 DONE=0\r\nCM=25 STATE=0 DONE=0\r\n"));  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(trace_count == before + 50 && wheel[0] == TRACK_REFERENCE_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(trace_count == before + 50 && at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
         serial_size = 0;  /* 清零或复位serial_size。 */
         bluetooth_command("SONAR OFF");  /* 处理调试串口 bluetooth_command。 */
         while (!bluetooth_tx_empty()) tx_ready();  /* 条件为真就重复，条件失效后退出循环。 */
@@ -936,7 +978,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         if (release || stale) {  /* 任一条件成立时。 */
             assert(!message && abs_i16(wheel[0]) == normal_inner);  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4, 6, 80);  /* 调用 run。 */
-            assert(!message && abs_i16(wheel[0]-TRACK_REFERENCE_SPEED)<=1 && abs_i16(wheel[1]-TRACK_REFERENCE_SPEED)<=1);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(!message && at_learning_limit(wheel[0]) && at_learning_limit(wheel[1]));  /* 校验模拟结果，不满足条件时报告失败。 */
         } else {  /* 前面分支未命中。 */
             assert(message && !strcmp(message, "STALL B") && !wheel[0] && !wheel[1]);  /* 校验模拟结果，不满足条件时报告失败。 */
             run(0, 0, 250);  /* 调用 run。 */
@@ -1088,21 +1130,21 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         at8236_set_axles(-90,120,DRIVER_COMMAND_LIMIT+45,-DRIVER_COMMAND_LIMIT-25);  /* 按实际通道和安装方向排列四轮命令。 */
         assert(wheel[0]==-90 && wheel[1]==120 && wheel[2]==DRIVER_COMMAND_LIMIT && wheel[3]==-DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "pace")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
-        assert(wheel[0] == TRACK_REFERENCE_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
         run(2, 2, 40);  /* 调用 run。 */
         for (i = 0; i < 10; i++) {  /* 按初值、继续条件和步进依次处理各项。 */
             run(4, 6, 15);  /* 调用 run。 */
             /* 回正阶段保留差速，检查车身前进量，不将外轮当成车身速度。 */
-            assert(wheel[0]>0 && wheel[1]>0 && wheel[0]+wheel[1] <= 2*TRACK_REFERENCE_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(wheel[0]>0 && wheel[1]>0 && wheel[0]+wheel[1] <= 2*(int)PACE_LEARN_COMMAND);  /* 校验模拟结果，不满足条件时报告失败。 */
             run(2, 2, 10);  /* 调用 run。 */
         }
         run(4, 6, 80);  /* 调用 run。 */
-        assert(wheel[0] == TRACK_REFERENCE_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
         run(31, 15, 10); run(4, 6, 100);  /* 调用 run，调用 run。 */
         assert(stage() == 1 && wheel[1] == wheel[0]);
         assert(wheel[0] >= (int)PACE_FORK_MM_S-1 && wheel[0] <= (int)PACE_FORK_MM_S);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "rear")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
-        assert(wheel[0] == TRACK_REFERENCE_SPEED && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 1, 30); /* 前排居中，中排见左线：车头朝左，两侧差速向右回正 */
         assert(wheel[0] > wheel[1] && wheel[1] > 0);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 8, 30);  /* 调用 run。 */
@@ -1110,7 +1152,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         run(2, 8, 30); /* 左内探头持续压线：前排决定向左跟弧 */
         assert(wheel[0] < wheel[1] && wheel[0] > 0);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 6, 60);  /* 调用 run。 */
-        assert(wheel[0] == TRACK_REFERENCE_SPEED && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "loss")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         run(2, 2, 20);  /* 调用 run。 */
         run(0, 0, 12);  /* 调用 run。 */
@@ -1223,16 +1265,16 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         if (!strcmp(argv[1],"video-late-x")) {  /* 检查括号内判据的反向结果。 */
             run(28,6,1); run(7,6,1);  /* 调用 run，调用 run。 */
             run(4,6,3); run(8,6,9);  /* 调用 run，调用 run。 */
-            assert(wheel[0]-wheel[1]>=160);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(steering_reached(wheel[0]-wheel[1],160));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,95);  /* 调用 run。 */
-            assert(stage()==7 && wheel[0]==SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(stage()==7 && at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,380); run(31,6,2); run(4,6,30);  /* 调用 run，调用 run，调用 run。 */
             assert(stage()==7 && !message);  /* 校验模拟结果，不满足条件时报告失败。 */
             advance_mm(160);  /* 调用 advance_mm。 */
             for (i=0;i<90;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
                 int mean=(wheel[0]+wheel[1])/2, delta=wheel[0]-wheel[1];  /* 计算并保存mean。 */
                 run(i>=30 && i<43 ? 8 : 4,6,1);  /* 调用 run。 */
-                assert(wheel[0]+wheel[1]<=2*SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+                assert(wheel[0]+wheel[1]<=2*(int)PACE_LEARN_COMMAND);  /* 校验模拟结果，不满足条件时报告失败。 */
                 assert((wheel[0]+wheel[1])/2<=mean+4);  /* 校验模拟结果，不满足条件时报告失败。 */
                 assert(abs_i16(wheel[0]-wheel[1]-delta)<=16);  /* 校验模拟结果，不满足条件时报告失败。 */
             }
@@ -1244,20 +1286,20 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             run(28,6,1); run(7,6,1);  /* 调用 run，调用 run。 */
             assert(!strncmp(ring_label,"R6 LOOP",7));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,99);  /* 调用 run。 */
-            assert(!strncmp(ring_label,"R6 LOOP",7) && wheel[0]==SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(!strncmp(ring_label,"R6 LOOP",7) && at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,1);  /* 调用 run。 */
-            assert(!strncmp(ring_label,"R7 SEEK",7) && wheel[0]==SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(!strncmp(ring_label,"R7 SEEK",7) && at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
             for (i=0;i<32;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
                 run(8,6,1);  /* 调用 run。 */
-                assert(wheel[0]+wheel[1]==2*SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+                assert(at_learning_limit((wheel[0]+wheel[1]+1)/2));  /* 校验模拟结果，不满足条件时报告失败。 */
                 assert(wheel[0]<=DRIVER_COMMAND_LIMIT && wheel[1]<=DRIVER_COMMAND_LIMIT);  /* 校验模拟结果，不满足条件时报告失败。 */
             }
-            assert(wheel[0]-wheel[1]>=160);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(steering_reached(wheel[0]-wheel[1],160));  /* 校验模拟结果，不满足条件时报告失败。 */
             for (i=0;i<405;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
                 run(4,6,1);  /* 调用 run。 */
-                assert(wheel[0]+wheel[1]<=2*SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+                assert(wheel[0]+wheel[1]<=2*(int)PACE_LEARN_COMMAND);  /* 校验模拟结果，不满足条件时报告失败。 */
             }
-            assert(wheel[0]==SMALL_LOOP_SPEED && wheel[1]==wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(at_learning_limit(wheel[0]) && wheel[1]==wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
             assert(!strncmp(ring_label,"R7 SEEK",7));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(7,6,1); run(28,6,1); run(4,6,3);  /* 调用 run，调用 run，调用 run。 */
             assert(stage()==7 && !strncmp(ring_label,"R7 RETURN",9));  /* 校验模拟结果，不满足条件时报告失败。 */
@@ -1291,7 +1333,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         else { run(15, 6, 4); run(30, 6, 4); }  /* 前面分支未命中，调用 run，调用 run。 */
         if (!strcmp(argv[1],"video-diagonal")) {  /* 检查括号内判据的反向结果。 */
             for (i=0;i<28;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
-                if (i==0) assert(wheel[0]==SMALL_LOOP_SPEED && wheel[1]==wheel[0]);  /* i等于0时，校验模拟结果，不满足条件时报告失败。 */
+                if (i==0) assert(at_learning_limit(wheel[0]) && wheel[1]==wheel[0]);  /* i等于0时，校验模拟结果，不满足条件时报告失败。 */
                 run(i<14 ? 1 : 16, i<14 ? 1 : 8, 1);  /* 调用 run。 */
                 if (i==13) assert(wheel[0]<wheel[1]);  /* i等于13时，校验模拟结果，不满足条件时报告失败。 */
                 if (i==27) assert(wheel[0]>wheel[1]);  /* i等于27时，校验模拟结果，不满足条件时报告失败。 */
@@ -1306,7 +1348,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
                 run(4,6,50); run(1,6,35); run(2,6,38);  /* 调用 run，调用 run，调用 run。 */
                 assert(wheel[1]-wheel[0]>100 && wheel[0]>0);  /* 校验模拟结果，不满足条件时报告失败。 */
                 run(6,6,15); assert(wheel[1]-wheel[0]>60);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
-                run(4,6,60); assert(wheel[0]==wheel[1] && wheel[0]==SMALL_LOOP_SPEED);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
+                run(4,6,60); assert(wheel[0]==wheel[1] && at_learning_limit(wheel[0]));  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
             }
             if (!strcmp(argv[1],"video-front-only")) {  /* 检查括号内判据的反向结果。 */
                 int side;  /* 本句完成前面启动的计算或调用。 */
@@ -1341,7 +1383,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
                 assert(wheel[0]>=speed && wheel[0]<=speed+OUTPUT_RAMP_ACCEL+8 && wheel[1]==wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
                 speed=wheel[0];  /* 计算并保存前进速度目标。 */
             }
-            assert(speed==SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(at_learning_limit(speed));  /* 校验模拟结果，不满足条件时报告失败。 */
             run(31,15,1);  /* 调用 run。 */
             assert(g_car.track.state!=RUN_FINISH);  /* 校验模拟结果，不满足条件时报告失败。 */
             run(4,6,20);  /* 调用 run。 */
@@ -1413,7 +1455,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         run(16, 6, 22); run(0, 2, 40);  /* 调用 run，调用 run。 */
         assert(!message && stage() == 7 && wheel[0] > 0 && wheel[1] > wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4, 6, 90);  /* 调用 run。 */
-        assert(stage() == 7 && wheel[0] == wheel[1] && wheel[0] == SMALL_LOOP_SPEED);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(stage() == 7 && wheel[0] == wheel[1] && at_learning_limit(wheel[0]));  /* 校验模拟结果，不满足条件时报告失败。 */
         if (!strcmp(argv[1],"video-lower-pulse")) {
             advance_mm(145); run(4,6,10);  /* 上方交点离开后已确认原道。 */
             short_x(31,4); run(4,6,3);  /* 3 ms全黑，控制拍只读到恢复后的中央线。 */
@@ -1435,7 +1477,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             for (i=0;i<24;i++) {  /* 按初值、继续条件和步进依次处理各项。 */
                 int bits = i<18 ? edge : 31;  /* 设置本拍黑线位，取值为按条件选择两个候选值之一。 */
                 run(bits, gap ? 0 : 6, 1);  /* 调用 run。 */
-                if (wheel[0]!=SMALL_LOOP_SPEED || wheel[1]!=SMALL_LOOP_SPEED) {  /* 任一条件成立时。 */
+                if (!at_learning_limit(wheel[0]) || !at_learning_limit(wheel[1])) {  /* 任一条件成立时。 */
                     fprintf(stderr,"%s %d ms bits=%d R%u L%d R%d\n",argv[1],10*i,bits,stage(),wheel[0],wheel[1]);  /* 调用 fprintf。 */
                     return 1;  /* 返回1。 */
                 }
@@ -1449,7 +1491,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         /* 上交点不能误计为下方十字。 */
         assert(g_car.track.state != RUN_FINISH && wheel[0]>0 && wheel[1]>0);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(31,15,1);  /* 调用 run。 */
-        assert(wheel[0]==SMALL_LOOP_SPEED && wheel[1]==wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]) && wheel[1]==wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4,6,10); run(31,0,1); check_finish_distance();  /* 调用 run，调用 run，调用 check_finish_distance。 */
         assert(g_car.track.state == RUN_FINISH && !wheel[0] && !wheel[1]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4,6,90); run(0,0,99); run(2,0,1); run(0,0,100);  /* 调用 run，调用 run，调用 run，调用 run。 */
@@ -1623,12 +1665,12 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(stage()==5 && abs_i16(wheel[0]-wheel[1])<=4);  /* 校验模拟结果，不满足条件时报告失败。 */
         assert(ring_label && !strncmp(ring_label,"LINE OK",7));  /* 校验模拟结果，不满足条件时报告失败。 */
         advance_mm(10); run(4, 0, 65); /* 仅前排稳定居中也能从低速升至巡航 */
-        assert(wheel[0] == (PACE_ENABLE ? TRACK_REFERENCE_SPEED : CONNECTOR_CRUISE_SPEED) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(4,0,2); run(4,6,6);  /* 调用 run，调用 run。 */
-        assert(wheel[0] == (PACE_ENABLE ? TRACK_REFERENCE_SPEED : CONNECTOR_CRUISE_SPEED) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         s_encoder_total[AT8236_CH_FL] += 10000;  /* s_encoder_total[AT8236_CH_FL]累加右侧增量。 */
         total_frame++; run(4, 6, 25);  /* 有效累计帧计数加一，调用 run。 */
-        assert(wheel[0] == (PACE_ENABLE ? TRACK_REFERENCE_SPEED : CONNECTOR_FOLLOW_LIMIT) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(at_learning_limit(wheel[0]) && wheel[1] == wheel[0]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(5,6,5); assert(stage()==5); /* 左侧分簇不能提前进入半速小圈 */
         run(2,6,20); assert(stage()==5 && wheel[1]>wheel[0]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(4,6,20);  /* 调用 run。 */
@@ -1639,11 +1681,11 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             assert(abs_i16(l-wheel[0])<=30 && abs_i16(r-wheel[1])<=30);  /* 校验模拟结果，不满足条件时报告失败。 */
             assert(abs_i16(wheel[0]-wheel[1])<=abs_i16(l-r));  /* 校验模拟结果，不满足条件时报告失败。 */
             /* 过线时允许从上拍轮速逐步收速，不能追随左支线。 */
-            if(i>=5) assert(wheel[0]==SMALL_LOOP_SPEED && wheel[1]==wheel[0]); /* 入口仅最左路压到支线，不应被带偏 */
+            if(i>=5) assert(at_learning_limit(wheel[0]) && wheel[1]==wheel[0]); /* 入口仅最左路压到支线，不应被带偏 */
         }
         assert(stage()==6 && wheel[0]==wheel[1]);  /* 校验模拟结果，不满足条件时报告失败。 */
         run(2, 6, 11);  /* 调用 run。 */
-        assert(wheel[0] < wheel[1] && wheel[0]+wheel[1]==2*SMALL_LOOP_SPEED); /* 内侧重新接线后才允许转弯 */
+        assert(wheel[0] < wheel[1] && at_learning_limit((wheel[0]+wheel[1]+1)/2)); /* 内侧重新接线后才允许转弯 */
         if (!strcmp(argv[1],"tight-cross-exit")) {  /* 检查括号内判据的反向结果。 */
             /* 入口后一直在弯上，内轮反转，中间偶尔漏一拍。 */
             for (i=0;i<3;i++) { run(8,6,12); run(0,6,2); }  /* 按初值、继续条件和步进依次处理各项。 */
@@ -1652,10 +1694,10 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             assert(stage()==7);  /* 校验模拟结果，不满足条件时报告失败。 */
             puts("PASS tight-cross-exit"); return 0;  /* 调用 puts。 */
         }
-        run(4,6,32); assert(stage()==6 && wheel[0]==SMALL_LOOP_SPEED && wheel[1]==wheel[0]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
+        run(4,6,32); assert(stage()==6 && at_learning_limit(wheel[0]) && wheel[1]==wheel[0]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(12,6,10); assert(wheel[0]>wheel[1]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(4,6,2); assert(wheel[0]>wheel[1]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
-        run(24,6,6); assert(wheel[0]-wheel[1]>=240);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
+        run(24,6,6); assert(steering_reached(wheel[0]-wheel[1],240));  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(8,6,10); assert(wheel[0]>wheel[1]);  /* 调用 run，校验模拟结果，不满足条件时报告失败。 */
         run(4,6,4);  /* 调用 run。 */
         advance_mm(210); run(4,6,2);  /* 调用 advance_mm，调用 run。 */

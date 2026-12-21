@@ -13,6 +13,7 @@ static int period, shift, trace;
 static unsigned start_at, query_at;
 static double max_speed, closest = 1e6;
 static unsigned phase_ticks[10];
+static unsigned rolling_pauses; /* 发车以后、进入停车区以前，正常循迹时双轮同时为零的拍数。 */
 static double x, y, angle;
 static double bend, radius, half_width=6.0, max_error;
 static int curve, direction, no_gain, gap_drop;
@@ -266,13 +267,13 @@ int main(int argc, char **argv)
             resume_y=y; resume_angle=angle;
         }
         if (!started && (wheel[0] || wheel[1])) { started=1; start_at=g_control_ticks; }
+        if (started && g_car.avoid.state==AVOID_NORMAL && g_car.track.phase==END_WAIT &&
+            !wheel[0] && !wheel[1]) rolling_pauses++;
         if (started) phase_ticks[g_car.avoid.state!=AVOID_NORMAL ? 9 : stage()]++;
         if (trace && (last_stage!=stage() || last_avoid!=g_car.avoid.state || tick%100==0 ||
                       (g_car.avoid.state && tick%10==0 && argc>6))) {
             printf("t=%5.2f s=%4.0f R%u S%d F%02d L%d R%d y=%.1f yaw=%.2f",tick*h,s,stage(),g_car.avoid.state,front,wheel[0],wheel[1],y,angle);
-#ifdef PACE_ENABLE
             printf(" gain=%u q8=%u",g_car.pace.gain_milli,g_car.pace.scale_q8);
-#endif
             if (g_car.avoid.state) {
                 printf(" est=%.1f,%.2f side=%d flags=%u%u%u", g_car.avoid.lateral_mm, g_car.avoid.heading_rad,
                        g_car.avoid.sweep_cycle_min_cm, g_car.avoid.confirm_from_gap,
@@ -284,7 +285,7 @@ int main(int argc, char **argv)
         if (g_car.track.phase==END_STOPPED || g_car.avoid.state==AVOID_FAILED ||
             (status_title && !strcmp(status_title,"STOP")) || s>9400 || closest<85.0) break;
     }
-    printf("white=%u span=%u ",white_ticks*CONTROL_PERIOD_MS,longest_white*CONTROL_PERIOD_MS);
+    printf("pauses=%u white=%u span=%u ",rolling_pauses,white_ticks*CONTROL_PERIOD_MS,longest_white*CONTROL_PERIOD_MS);
     if (curve) {
         printf("x=%.1f S%d F%u Y%.1f H%.3f ",x,g_car.avoid.failed_stage,g_car.sensor.raw,
                g_car.avoid.lateral_mm,g_car.avoid.heading_rad);
@@ -292,7 +293,7 @@ int main(int argc, char **argv)
                done,g_car.avoid.state,resumed,front_resume,resume_y,resume_angle,x-bend-radius,
                y,direction*sin(angle),max_error,box_gap,(g_control_ticks-start_at)*h,message?message:"-");
         /* 回线必须赶在前排压到弯道前。出弯300 mm后再验证位置和朝向。 */
-        return !done || !pivot_started || !resumed || front_resume>=bend-810.0 || box_gap<=0 ||
+        return !done || rolling_pauses || !pivot_started || !resumed || front_resume>=bend-810.0 || box_gap<=0 ||
                fabs(x-bend-radius)>25 || direction*sin(angle)<.95 || max_error>75;
     }
     printf("gain=%.3f period=%d lag=%.3f phase=%d time=%.2f s=%.1f max=%.1f clearance=%.1f R%u S%d n=%d y=%.1f yaw=%.2f %s",
@@ -308,10 +309,10 @@ int main(int argc, char **argv)
     puts("");
     if (g_car.track.state!=RUN_FINISH || !done || !in || !out || !phase_ticks[4] ||
         g_car.avoid.completed != 1 || closest < 85 || !resumed || !pivot_started ||
+        /* 在这组正常全程工况，普通循迹不能停轮或在一拍内跳变超过单轮量程的10%。 */
+        rolling_pauses || zone_steps[0]>DRIVER_COMMAND_LIMIT/10 ||
         box_gap<=0 || front_resume>=600.0 ||
         !phase_ticks[6] || !phase_ticks[7] || s<9295 || s>9320 || wheel[0] || wheel[1]) return 1;
-#ifdef PACE_ENABLE
     assert(displayed_ms == (g_control_ticks-start_at)*CONTROL_PERIOD_MS);
-#endif
     return 0;
 }

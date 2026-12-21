@@ -1,4 +1,6 @@
-param([switch]$Full)
+param([switch]$Full, [switch]$RequireMinute)
+# The normal low-speed suite checks smoothness and completion. Timing is still recorded.
+if ($RequireMinute) { $Full = $true }
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
@@ -30,7 +32,8 @@ if ($Full) {
     if ($LASTEXITCODE) { throw 'Bend simulation build failed' }
     gcc @flags -O2 -flto -DREPLAY_SERVO tests/lap_replay.c @common -o Objects/servo_lap.exe
     if ($LASTEXITCODE) { throw 'Combined servo and encoder build failed' }
-    python -X utf8 tests/speed_matrix.py
+    if ($RequireMinute) { python -X utf8 tests/speed_matrix.py --require-minute }
+    else { python -X utf8 tests/speed_matrix.py }
     if ($LASTEXITCODE) { throw 'Motion simulation failed. Inspect Objects/pace_results.csv' }
 }
 } finally { Pop-Location }

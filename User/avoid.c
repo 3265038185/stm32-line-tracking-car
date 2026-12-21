@@ -38,6 +38,7 @@ static void enter(avoid_t *a, avoid_state_t next, uint32_t now)  /* 接口用途
         a->start_l = (uint32_t)at8236_encoder_total(AT8236_CH_FL);  /* 计算并保存起点左。 */
         a->start_r = (uint32_t)at8236_encoder_total(AT8236_CH_FR);  /* 计算并保存起点右。 */
     }
+    a->sweep_line_phase = 0;  /* 不跨避障阶段拼接两段黑线。 */
     a->coast_r_mm = 0.0f;  /* 不把换向前的惯性带入下一阶段。 */
     a->state = next;  /* 设置运行阶段，取值为下一避障阶段。 */
 #if SERVO_ENABLE && SERVO_AVOID_LOOK_ENABLE  /* 编译时选择对应实现。 */
@@ -436,7 +437,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (a->stripe_state && narrow && (!a->confirm_from_gap || (bits & 4u))) {  /* 所列条件同时成立时。 */
             int16_t correction=(int16_t)(STEER_SIGN*s->error/4);  /* 计算并保存修正量。 */
             if (bits & 4u) {  /* 按位检查指定信号，依据结果决定是否执行。 */
-                /* 中排也居中时三拍即可；只有前排时连续八拍确认。
+                /* 掉帧复核只用前排，接线后中央连续见窄线四拍才交接。
                  * 相邻两探头同时见黑也能跟随，但丢掉中央就重新计数。 */
                 if (++a->centered >= 4u) {  /* 求出判断式，非零才执行分支。 */
                     a->completed++;  /* a->completed加一。 */
@@ -777,7 +778,26 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         /* 回切角大时，过早抓住左侧平行线会沿它一直走。接近同向时，
          * 保留原来的近线提示能力。若里程推算车头已经过线、前排中央或左侧
          * 才刚看见窄线，允许先跟随，不能在此处直接宣告回线完成。 */
-        if (a->stripe_state || ((hint || ((s->raw & AVOID_REJOIN_MASK) &&
+        /* 斜穿窄线时，前排可能依次扫到右、中央、左，压线时刻落在两次
+         * 编码器回包之间。要求连续的方向证据，只允许开始回正，不能直接交接。
+         * 单独看到右边、横线全黑、距离过远或旧读数都不视为原线。 */
+        uint8_t sweep = 0;
+        if (!a->stripe_state && !a->confirm_from_gap && a->signed_feedback == 3u &&
+            a->heading_rad < -0.70f && now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS &&
+            mm >= AVOID_SIDE_MM / 3u && hint_bits != 31u && !(hint_groups & (hint_groups - 1u))) {
+            if (now - a->sweep_line_tick > 320u / CONTROL_PERIOD_MS) a->sweep_line_phase = 0;
+            if (hint_bits == 16u || hint_bits == 24u || hint_bits == 8u) {
+                a->sweep_line_phase = 1;
+                a->sweep_line_tick = now;
+            } else if (a->sweep_line_phase && (hint_bits & 14u) == 14u) {
+                /* 大角度斜穿时投影变宽，中间三路会同时见黑。普通邻线只扫过
+                 * 单点或相邻两点时，仍须满足原先更严格的原道位置判断。 */
+                a->sweep_line_phase = 2;
+            } else if (a->sweep_line_phase == 2u && (hint_bits == 1u || hint_bits == 2u || hint_bits == 3u) &&
+                       fabsf(front_y) <= AVOID_LANE_MM + 15.0f && fabsf(stripe_y) <= AVOID_LANE_MM + 15.0f)
+                sweep = 1;
+        } else a->sweep_line_phase = 0;
+        if (a->stripe_state || sweep || ((hint || ((s->raw & AVOID_REJOIN_MASK) &&
             fabsf(front_y) <= AVOID_LANE_MM)) &&
             (fabsf(a->heading_rad) < 0.70f || fabsf(stripe_y) <= AVOID_LANE_MM ||
              (hint && !a->confirm_from_gap && a->signed_feedback == 3u && stripe_y < 0.0f)))) {  /* 所列条件同时成立时。 */
@@ -1010,16 +1030,27 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         speed = speed*4/5; turn = turn*4/5;  /* 计算并保存前进速度目标，计算并保存避障半差速。 */
     }
     /* 同一段连续运动内限制单轮的变化量。障碍、超时等停轮分支
-     * 已在上方返回，换向停稳和堵转助力不经过这里的限幅。 */
+     * 已在上方直接返回。普通轮令先算堵转助力，再按当前阶段限幅。 */
     *left = speed - turn;  /* 计算并保存左侧轮速目标。 */
     *right = speed + turn;  /* 计算并保存右侧轮速目标。 */
+    /* 只有新鲜回包显示某侧持续不动才为该侧助力。先算助力、再平滑，
+     * 防止 S7 的助力突然跳过斜坡。零速故障在到达这里之前已直接返回。 */
+    if ((avoid_can_wait_encoder(a->state) ||
+        a->state == AVOID_BACK || a->state == AVOID_ALIGN) &&
+        now-a->encoder_tick <= 100u / CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */
+        int16_t assist = a->state == AVOID_LEFT ? AVOID_PIVOT_ASSIST : AVOID_RETURN_ASSIST;  /* 设置助力，取值为按条件选择两个候选值之一。 */
+        if ((watched & 1u) && now-a->moved_l >= TURN_ASSIST_WAIT_MS / CONTROL_PERIOD_MS)  /* 所列条件同时成立时。 */
+            *left = *left < 0 ? -assist : assist;  /* 设置左侧轮速目标，取值为按条件选择两个候选值之一。 */
+        if ((watched & 2u) && now-a->moved_r >= TURN_ASSIST_WAIT_MS / CONTROL_PERIOD_MS)  /* 所列条件同时成立时。 */
+            *right = *right < 0 ? -assist : assist;  /* 设置右侧轮速目标，取值为按条件选择两个候选值之一。 */
+    }
     if ((last_l || last_r) && !a->return_near &&
         ((a->state == AVOID_BACK && (a->stripe_state || a->signed_feedback == 3u) &&
           !a->limit_check && !a->confirm_from_gap) ||
          (a->state == AVOID_PARALLEL && a->side_clear))) {  /* 所列条件同时成立时。 */
         /* S4从斜行切到回正时，原本右轮一拍内由正转变为反转。
-         * 保持两侧同步过渡，S7沿用原回线步长。前面的零速保护直接返回。 */
-        const int16_t step = a->state == AVOID_PARALLEL ? 20 : 16;
+         * 保持两侧同步过渡，S7每拍最多改12格，给低速助力留出余量。前面的零速保护直接返回。 */
+        const int16_t step = a->state == AVOID_PARALLEL ? 20 : 12;
         int16_t dl_cmd = *left - last_l, dr_cmd = *right - last_r;  /* 计算并保存dl_cmd。 */
         int16_t peak = dl_cmd < 0 ? -dl_cmd : dl_cmd;  /* 设置peak，取值为按条件选择两个候选值之一。 */
         if (dr_cmd > peak) peak = dr_cmd;  /* dr_cmd超过peak时，设置peak，取值为dr_cmd。 */
@@ -1031,17 +1062,6 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     }
     a->last_l = *left;  /* 计算并保存上次左。 */
     a->last_r = *right;  /* 计算并保存上次右。 */
-    /* 回切的右转和随后横穿需要克服静摩擦。只在有新鲜反馈且该侧
-     * 持续不动时给它一次持续到恢复的有限助力，另一侧按原目标走。 */
-    if ((avoid_can_wait_encoder(a->state) ||
-         a->state == AVOID_BACK || a->state == AVOID_ALIGN) &&
-        now-a->encoder_tick <= 100u / CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */
-        int16_t assist = a->state == AVOID_LEFT ? AVOID_PIVOT_ASSIST : AVOID_RETURN_ASSIST;  /* 设置助力，取值为按条件选择两个候选值之一。 */
-        if ((watched & 1u) && now-a->moved_l >= TURN_ASSIST_WAIT_MS / CONTROL_PERIOD_MS)  /* 所列条件同时成立时。 */
-            *left = *left < 0 ? -assist : assist;  /* 设置左侧轮速目标，取值为按条件选择两个候选值之一。 */
-        if ((watched & 2u) && now-a->moved_r >= TURN_ASSIST_WAIT_MS / CONTROL_PERIOD_MS)  /* 所列条件同时成立时。 */
-            *right = *right < 0 ? -assist : assist;  /* 设置右侧轮速目标，取值为按条件选择两个候选值之一。 */
-    }
     a->watched = ((*left >= 40 || *left <= -40) ? 1u : 0u) |
                  ((*right >= 40 || *right <= -40) ? 2u : 0u);  /* 按条件选择两个候选值之一，写入a->watched。 */
     a->sign_l = *left >= 0 ? 1 : -1;  /* 设置方向符号左，取值为按条件选择两个候选值之一。 */

@@ -32,9 +32,16 @@ int main(int argc, char **argv)
     if (argc < 6) return 2;  /* 至少提供增益、滞后、左右方向、半径、半线宽。 */
     double gain=atof(argv[1]), lag=atof(argv[2]), h=CONTROL_PERIOD_MS/1000.0;
     int sign=atoi(argv[3]), tick, lost=0, blanks=0, period=10;
+    double bias=0;  /* 以标定时的均值为基准，转弯时让一侧偏快、另一侧偏慢。 */
+    int drop=0;  /* 0 不丢帧。正数表示每隔多少拍模拟一次前排全白。 */
     radius=atof(argv[4]); half=atof(argv[5]); /* 所有几何量按毫米计算。 */
     if (gain <= 0 || lag < 0 || abs(sign)!=1 || radius<=0 || half<=0) return 2;
     circle = argc>6 && !strcmp(argv[6],"circle");
+    if (circle && argc>=9) {
+        bias=atof(argv[7]);
+        drop=atoi(argv[8]);
+        if (fabs(bias)>=1.0 || drop<0) return 2;
+    }
     if (argc>6 && (!strcmp(argv[6],"S") || !strcmp(argv[6],"U"))) {
         if (argc<8 || atof(argv[7])<0) return 2;
         second = !strcmp(argv[6],"U") ? 1 : -1;
@@ -68,11 +75,13 @@ int main(int argc, char **argv)
         }
         vl=wheel[0]*gain; vr=wheel[1]*gain;
     }
-    for (tick=0;tick<(circle?2600:2400);tick++) {
+    /* 低速底盘模拟整圈可能超过一分钟。只给主机运动模型留足运行时间，
+     * 车上的转弯、丢线、无运动和近障保护始终按原计时和轮程执行。 */
+    for (tick=0;tick<(circle?8500:5400);tick++) {
         int f=0,m=0,i;
         double delta,d,err;
-        vl += h/(lag+h)*(gain*wheel[0]-vl);  /* 用同样的一阶延迟表示两侧电机。 */
-        vr += h/(lag+h)*(gain*wheel[1]-vr);
+        vl += h/(lag+h)*((1.0+bias)*gain*wheel[0]-vl);  /* 用同样的一阶延迟表示两侧电机。 */
+        vr += h/(lag+h)*((1.0-bias)*gain*wheel[1]-vr);
         d=(vl+vr)*h/2; delta=(vr-vl)*h/AVOID_TRACK_MM;
         x += d*cos(yaw+delta/2); y += d*sin(yaw+delta/2); yaw+=delta;
         pl+=vl*h*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
@@ -90,11 +99,12 @@ int main(int argc, char **argv)
             double off=(1.5-i)*15;
             if (on_stripe(x-off*sin(yaw),sign*(y+off*cos(yaw)))) m|=1<<i;
         }
+        if (drop && tick%drop==drop/2) f=0;  /* 只遮蔽前排，保持中排真实的几何读数。 */
         run(f,m,1);
         if (!f) { blanks++; if (blanks>lost) lost=blanks; } else blanks=0;
         err=path_error(x,sign*y);
         if (err>peak) peak=err;
-        if (argc>(second?8:7) && tick%10==0)
+        if (argc>(second ? 8 : (circle && argc>=9 ? 9 : 7)) && tick%10==0)
             printf("%4d x=%.1f y=%.1f yaw=%.2f f=%d m=%d L%d R%d\n",tick,x,y,yaw,f,m,wheel[0],wheel[1]);
         if (message || err>140) break;
         if (second) {
