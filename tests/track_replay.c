@@ -623,17 +623,36 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
     } else if (!strcmp(argv[1], "bypass-echo")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l=0,r=0;  /* 声明a，计算并保存s，计算并保存左。 */
         avoid_init(&a); a.state=AVOID_BYPASS; a.encoder_tick=100;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为旁通，设置最近有效编码器帧时刻，取值为100。 */
-        assert(avoid_step(&a,100,10,0,&s,&l,&r) && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(avoid_step(&a,101,-1,0,&s,&l,&r) && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(avoid_step(&a,107,40,0,&s,&l,&r) && l>0 && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(avoid_step(&a,114,10,0,&s,&l,&r) && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(avoid_step(&a,121,10,0,&s,&l,&r) && !l && !r && a.state==AVOID_FAILED);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(avoid_step(&a,100,10,0,&s,&l,&r) && l>0 && r>0);
+        assert(avoid_step(&a,101,5,0,&s,&l,&r) && !l && !r);
+        assert(avoid_step(&a,102,-1,0,&s,&l,&r) && !l && !r);
+        assert(avoid_step(&a,108,0,0,&s,&l,&r) && !l && !r);
+        assert(avoid_step(&a,115,6,0,&s,&l,&r) && l>0 && r>0);
+        assert(avoid_step(&a,122,4,0,&s,&l,&r) && !l && !r);
+        assert(avoid_step(&a,129,5,0,&s,&l,&r) && !l && !r && a.state==AVOID_BYPASS);
+        assert(avoid_step(&a,162,5,0,&s,&l,&r) && !l && !r && a.state==AVOID_FAILED);
     } else if (!strcmp(argv[1], "inner-obstacle")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         run(2,6,40);  /* 调用 run。 */
         next_echo=14;run(2,6,7);  /* 设置下一回波，取值为14，调用 run。 */
         assert(g_car.avoid.state==AVOID_CONFIRM);  /* 校验模拟结果，不满足条件时报告失败。 */
         next_echo=13;run(2,6,1);  /* 设置下一回波，取值为13，调用 run。 */
         assert(g_car.avoid.state==AVOID_LEFT);  /* 校验模拟结果，不满足条件时报告失败。 */
+#ifndef REPLAY_SERVO
+    } else if (!strcmp(argv[1],"front-recheck")) {
+        extern uint8_t replay_front_check, replay_front_block;
+        avoid_t a; sensor_t s={0}; int16_t l=125,r=125;
+        avoid_init(&a); a.state=AVOID_PARALLEL; a.encoder_tick=100;
+        a.entered=100; a.heading_rad=a.leg_angle; a.encoder_frame=total_frame;
+        replay_front_check=1;
+        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_PARALLEL);
+        replay_front_check=0; ++total_frame;
+        assert(avoid_step(&a,115,-1,1,&s,&l,&r) && l>0 && r>0);
+        replay_front_check=1; a.state=AVOID_BYPASS;
+        assert(avoid_step(&a,116,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_BYPASS);
+        replay_front_block=1; replay_front_check=0;
+        assert(avoid_step(&a,123,-1,1,&s,&l,&r) && !l && !r &&
+               a.state==AVOID_FAILED && !strcmp(a.failure,"BLOCKED"));
+#endif
     } else if (!strcmp(argv[1],"left-query")) {
         g_car.avoid.state=AVOID_LEFT;
         g_car.avoid.encoder_tick=100;

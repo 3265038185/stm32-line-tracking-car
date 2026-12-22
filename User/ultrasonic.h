@@ -53,6 +53,7 @@ void     servo_sweep_stop(uint32_t now);  /* 接口用途：停止侧扫并让�
 int16_t  servo_sweep_step(uint32_t now, int16_t echo_cm);  /* 接口用途：处理当前回波并推进侧扫。 */
 uint8_t  servo_sweep_active(void);  /* 接口用途：控制舵机 servo_sweep_active。 */
 /* 扫掠期间的安全锁存：正前很近或右侧过近。 */
+uint8_t  servo_sweep_checking(void);  /* 非零表示正前复测中，轮令必须保持为零。 */
 uint8_t  servo_sweep_front_blocked(void);  /* 接口用途：控制舵机 servo_sweep_front_blocked。 */
 /* 一趟结束返回1：正值为侧向有效距离，0表示证据不足，不能确认净空。 */
 uint8_t  servo_sweep_take_cycle(int16_t *min_cm, uint8_t *min_deg);  /* 接口用途：控制舵机 servo_sweep_take_cycle。 */

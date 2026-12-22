@@ -180,7 +180,7 @@ static uint8_t  s_radar_min_deg;  /* 跨调用保留侧向测距最小角度。 
 static uint8_t  s_radar_done;  /* 跨调用保留侧向测距完成标志。 */
 
 /* 绕障扫掠：正前 ↔ 右侧 连续慢扫。 */
-enum { SERVO_SWEEP_IDLE, SERVO_SWEEP_SETTLE, SERVO_SWEEP_MEASURE };  /* 按书写顺序给各阶段编号，首项默认从零开始。 */
+enum { SERVO_SWEEP_IDLE, SERVO_SWEEP_SETTLE, SERVO_SWEEP_MEASURE, SERVO_SWEEP_RECHECK };  /* 按书写顺序给各阶段编号，首项默认从零开始。 */
 static uint8_t  s_sweep_state;  /* 跨调用保留扫掠状态。 */
 static uint8_t  s_sweep_angle;  /* 跨调用保留扫掠角度。 */
 static int8_t   s_sweep_dir;  /* 跨调用保留扫掠方向。 */
@@ -491,6 +491,11 @@ uint8_t servo_sweep_active(void)  /* 接口用途：控制舵机 servo_sweep_act
     return (uint8_t)(s_sweep_state != SERVO_SWEEP_IDLE);  /* 按接口类型返回(s_sweep_state != SERVO_SWEEP_IDLE)。 */
 }
 
+uint8_t servo_sweep_checking(void)
+{
+    return s_sweep_state == SERVO_SWEEP_RECHECK && !s_sweep_front_blocked;
+}
+
 uint8_t servo_sweep_front_blocked(void)  /* 接口用途：控制舵机 servo_sweep_front_blocked。 */
 {
     return s_sweep_front_blocked;  /* 返回s_sweep_front_blocked。 */
@@ -558,10 +563,16 @@ int16_t servo_sweep_step(uint32_t now, int16_t echo_cm)  /* 接口用途：处�
             (side == 0 || side > (int16_t)AVOID_SIDE_PRESENT_CM)) side = -1;  /* 所列条件同时成立时，计算并保存侧向。 */
         if (echo_cm >= 0) {  /* 本次测距厘米数达到或超过0时。 */
             if (echo_cm > 0) {  /* 本次测距厘米数超过0时。 */
-                /* 正前（只取最高角附近）太近：立即锁存，避免撞上前方障碍。 */
+                /* 正前一次近障就要求车轮停住。舵机不再向右扫，
+                 * 保持正前方复测，防止把右侧距离当作前方净空。 */
                 if (s_sweep_angle + AVOID_SWEEP_FRONT_MARGIN_DEG >= SERVO_SWEEP_HIGH_DEG &&
-                    echo_cm <= (int16_t)OBSTACLE_BRAKE_CM)  /* 所列条件同时成立时。 */
-                    s_sweep_front_blocked = 1;  /* 将s_sweep_front_blocked置为1。 */
+                    echo_cm <= (int16_t)OBSTACLE_BRAKE_CM) {
+                    s_sweep_angle = SERVO_SWEEP_HIGH_DEG;
+                    servo_pulse(s_sweep_angle);
+                    s_sweep_state = SERVO_SWEEP_RECHECK;
+                    s_sweep_tick = now;
+                    return -1;
+                }
                 if (s_sweep_angle <= SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG) {  /* 求出判断式，非零才执行分支。 */
                     if (s_sweep_min_cm == 0u || (uint16_t)echo_cm < s_sweep_min_cm) {  /* 任一条件成立时。 */
                         s_sweep_min_cm = (uint16_t)echo_cm;  /* 计算并保存扫掠最小厘米。 */
@@ -577,6 +588,20 @@ int16_t servo_sweep_step(uint32_t now, int16_t echo_cm)  /* 接口用途：处�
             sweep_advance(now);  /* 切换侧扫角度或结束本轮扫描。 */
         }
         break;  /* 退出本层循环或选择结构。 */
+    case SERVO_SWEEP_RECHECK:
+        /* 复测时车轮静止。一次有效距离超过制动值就继续，
+         * 近距、无回波或没有新结果都保持停车，不再要求额外净空。 */
+        if (s_sweep_front_blocked) break;
+        if (now - s_sweep_tick >= 400u / CONTROL_PERIOD_MS) {
+            s_sweep_front_blocked = 1;  /* 持续近障或失去测距时不允许延迟自启动。 */
+        } else if (echo_cm > (int16_t)OBSTACLE_BRAKE_CM) {
+            /* 从正前重新向右扫。旧的侧距不能决定是否回线。 */
+            s_sweep_dir = -1;
+            s_sweep_min_cm = s_sweep_min_deg = s_sweep_side_missing = 0;
+            s_sweep_cycle_done = 0;
+            sweep_advance(now);
+        }
+        break;
     default:  /* 处理未列出的取值。 */
         s_sweep_state = SERVO_SWEEP_IDLE;  /* 设置扫掠状态，取值为SERVO_SWEEP_IDLE。 */
         break;  /* 退出本层循环或选择结构。 */
@@ -697,6 +722,7 @@ void servo_sweep_begin(uint32_t now) { (void)now; }  /* 接口用途：启动右
 void servo_sweep_stop(uint32_t now) { (void)now; }  /* 接口用途：停止侧扫并让探头回正。 */
 int16_t servo_sweep_step(uint32_t now, int16_t echo_cm) { (void)now; (void)echo_cm; return -1; }  /* 接口用途：处理当前回波并推进侧扫。 */
 uint8_t servo_sweep_active(void) { return 0; }  /* 接口用途：控制舵机 servo_sweep_active。 */
+uint8_t servo_sweep_checking(void) { return 0; }
 uint8_t servo_sweep_front_blocked(void) { return 0; }  /* 接口用途：控制舵机 servo_sweep_front_blocked。 */
 uint8_t servo_sweep_take_cycle(int16_t *min_cm, uint8_t *min_deg)  /* 接口用途：控制舵机 servo_sweep_take_cycle。 */
 { (void)min_cm; (void)min_deg; return 0; }

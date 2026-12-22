@@ -81,7 +81,9 @@ int16_t servo_sweep_step(uint32_t now, int16_t echo_cm) { (void)now; (void)echo_
 uint8_t servo_sweep_active(void) { return 0; }  /* 接口用途：控制舵机 servo_sweep_active。 */
 uint8_t servo_sweep_take_cycle(int16_t *min_cm, uint8_t *min_deg)  /* 接口用途：控制舵机 servo_sweep_take_cycle。 */
 { (void)min_cm; (void)min_deg; return 0; }
-uint8_t servo_sweep_front_blocked(void) { return 0; }  /* 接口用途：控制舵机 servo_sweep_front_blocked。 */
+uint8_t replay_front_check, replay_front_block;
+uint8_t servo_sweep_checking(void) { return replay_front_check; }
+uint8_t servo_sweep_front_blocked(void) { return replay_front_block; }  /* 接口用途：控制舵机 servo_sweep_front_blocked。 */
 #endif
 void oled_show_distance(uint16_t cm, uint8_t stage, int16_t error, uint8_t mask,
                         uint8_t flags, uint8_t centered, uint8_t raw,

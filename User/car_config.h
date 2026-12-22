@@ -276,7 +276,7 @@
 #define AVOID_ENABLE          1u    /* 0=单独验证循迹，1=在直线上自动避障 */
 #define OBSTACLE_STOP_CM      22u   /* 从探头面起量；连续两次进入此范围才开始左绕 */
 #define AVOID_SIDE_LINE_NEAR_CM 20u /* 前排中央/偏侧单线在 20cm 内允许绕障 */
-#define OBSTACLE_BRAKE_CM     10u   /* 已贴近障碍时，首次回波就停车确认 */
+#define OBSTACLE_BRAKE_CM      5u   /* 正前近障制动距离。S4/S5 只有复测仍不安全才锁停。 */
 #define AVOID_CONFIRM_SPEED   110   /* 等下一帧超声波时的前进指令，约一个70ms测距周期 */
 #define AVOID_AHEAD_CM        65u   /* 前方障碍的判定距离 */
 #define AVOID_PHASE_SETTLE_MS 200u  /* 换向时等待新轮程的常规窗口，满足条件可提前结束。 */

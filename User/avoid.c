@@ -364,6 +364,16 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         a->encoder_frame = frame;  /* 设置累计编码器帧序号，取值为帧。 */
         a->encoder_tick = now;  /* 设置最近有效编码器帧时刻，取值为当前控制拍。 */
     }
+    /* 先更新制动滑行产生的编码器位移，再暂停 S4/S5。
+     * 本次调用入口已置零轮令，复测期间不能推进阶段或触发堵转助力。 */
+    if (a->state == AVOID_PARALLEL || a->state == AVOID_BYPASS) {
+        if (servo_sweep_front_blocked()) return fail(a, "BLOCKED");
+        if (servo_sweep_checking()) {
+            a->sweep_cycle_done = 0;
+            a->sweep_cycle_min_cm = -1;
+            return 1;
+        }
+    }
     if (a->settling) {  /* a->settling非零时。 */
         /* 停稳后，两排看到同一条单线时可估计入弯前的微小偏角。
          * 传感器误差100约为一个前排探头间距，按15mm初估。 */
@@ -552,7 +562,6 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     case AVOID_PARALLEL:  /* 处理回正。 */
         /* 沿本次计算的斜边向左前行，直到底盘让开障碍。 */
         goal=mm+30u;  /* 计算并保存目标行程。 */
-        if (servo_sweep_front_blocked()) return fail(a,"BLOCKED");  /* 求出判断式，非零才执行分支，记录"BLOCKED"并退出本次避障处理。 */
         a->sweep_cycle_done = 0;  /* 清零或复位a->sweep_cycle_done。 */
         /* 即使航向估算偏小，也不能无限延长向左前方的斜边。 */
         if (a->lateral_mm < AVOID_SIDE_MM && !a->side_clear &&
@@ -586,7 +595,6 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     {
         uint32_t base_goal=AVOID_HALF_BODY_MM;  /* 设置base_goal，取值为AVOID_HALF_BODY_MM。 */
         /* 扫掠正前方遇到近障立即停车。侧向测量只决定是否允许右转。 */
-        if (servo_sweep_front_blocked()) return fail(a,"BLOCKED");  /* 求出判断式，非零才执行分支，记录"BLOCKED"并退出本次避障处理。 */
 
         /* 走满105毫米时丢弃之前的扫描结果，停车等右扫结束。
          * 右扫中任一角度见近障就继续旁通；下一次净空即可回切。 */
@@ -954,10 +962,10 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         return fail(a, "STATE");  /* 记录"STATE"并退出本次避障处理。 */
     }
     if (a->state == AVOID_BYPASS && a->bypass_braked) {  /* 所列条件同时成立时。 */
-        if ((echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM) ||
-            now - a->bypass_brake_tick > 250u / CONTROL_PERIOD_MS)  /* 所列条件同时成立时。 */
-            return fail(a,"BLOCKED");  /* 记录"BLOCKED"并退出本次避障处理。 */
-        if (echo < 0) return 1;  /* 前方回波距离小于0时，返回1。 */
+        /* 未启用侧扫时，固定前向的测距也按相同标准复核。 */
+        if (now - a->bypass_brake_tick >= 400u / CONTROL_PERIOD_MS)
+            return fail(a,"BLOCKED");
+        if (echo <= (int16_t)OBSTACLE_BRAKE_CM) return 1;  /* 包含无回波与尚未更新。 */
         a->bypass_braked = 0;  /* 清零或复位a->bypass_braked。 */
     }
     if (speed && echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM) {  /* 所列条件同时成立时。 */

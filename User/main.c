@@ -860,7 +860,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
 
     } else if (g_control_ticks - obstacle_seen > 1500u / CONTROL_PERIOD_MS)  /* 前面分支未命中，检查经过的节拍是否满足时间限制。 */
         obstacle_nearby = 0;  /* 清零或复位近期近障标志。 */
-    /* 这里只提前收速。22 cm 确认绕障与10 cm制动仍由原避障程序负责。 */
+    /* 这里只提前收速。22 cm 确认绕障与近距制动仍由原避障程序负责。 */
     if (echo > 0 && echo <= (int16_t)AVOID_AHEAD_CM) {
         approach_cm = (uint8_t)echo;  /* 两次回波之间不因暂时没有新读数而反复给油。 */
         approach_object = echo <= (int16_t)PACE_APPROACH_CM ? 2u : 1u;  /* 在触发绕障前先平稳降速。 */
