@@ -385,9 +385,9 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (now-a->entered < 40u/CONTROL_PERIOD_MS ||
             (a->encoder_tick != now && now-a->entered < AVOID_PHASE_SETTLE_MS/CONTROL_PERIOD_MS))  /* 所列条件同时成立时。 */
             return 1;  /* 返回1。 */
-        /* S6：舵机从侧面回正后，先拿到本阶段的新累计帧再转动。
+        /* S2 和 S6 必须以停稳后的新累计帧为起点。等待时保持零轮令。
          * 不能把进入阶段时写入的时间当成已经收到编码器回包。 */
-        if (a->state == AVOID_INWARD && a->encoder_tick != now) {  /* 所列条件同时成立时。 */
+        if ((a->state == AVOID_LEFT || a->state == AVOID_INWARD) && a->encoder_tick != now) {  /* 所列条件同时成立时。 */
             if (now - a->encoder_tick >= ENCODER_RETRY_LIMIT_MS / CONTROL_PERIOD_MS)  /* 检查经过的节拍是否满足时间限制。 */
                 return fail(a, "NO ENC");  /* 记录"NO ENC"并退出本次避障处理。 */
             return 1;  /* 返回1。 */
@@ -454,7 +454,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     if (a->state==AVOID_BACK) a->centered=0; /* 新帧已恢复，结束掉帧确认窗口。 */
     /* 暂停时左右轮输出保持函数入口的零值。保留上一次方向符号，
      * 用下一帧的累计差值补算停轮前的转角，不重置航向。 */
-    if ((a->state == AVOID_INWARD && now-a->encoder_tick >= INWARD_PAUSE_MS / CONTROL_PERIOD_MS) ||
+    if (((a->state == AVOID_LEFT || a->state == AVOID_INWARD) && now-a->encoder_tick >= INWARD_PAUSE_MS / CONTROL_PERIOD_MS) ||
         now - a->encoder_tick > AVOID_ENCODER_TIMEOUT_MS / CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */
         /* S2 至 S6 先停轮等新累计帧。等帧期间保留里程和航向，恢复后继续当前动作。 */
         if (avoid_can_wait_encoder(a->state) && now - a->encoder_tick < ENCODER_RETRY_LIMIT_MS / CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */

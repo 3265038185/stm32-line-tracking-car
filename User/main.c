@@ -526,11 +526,12 @@ static uint8_t encoder_query_due(uint32_t now, uint32_t last_request)  /* 接口
 {
     uint8_t waiting = avoid_can_wait_encoder(g_car.avoid.state);  /* 检查当前阶段能否等待反馈，写入waiting。 */
     uint32_t since_request = now - last_request;  /* 计算并保存since_request。 */
-    uint32_t retry_ms = g_car.avoid.state == AVOID_INWARD ? 200u : AVOID_ENCODER_TIMEOUT_MS;  /* 设置retry_ms，取值为按条件选择两个候选值之一。 */
+    uint32_t retry_ms = (g_car.avoid.state == AVOID_INWARD || g_car.avoid.state == AVOID_LEFT) ? 200u : AVOID_ENCODER_TIMEOUT_MS;  /* 设置retry_ms，取值为按条件选择两个候选值之一。 */
     uint32_t interval = 100u;  /* 设置interval，取值为100u。 */
     if (g_car.track.phase == END_DRIVE || (finish_approach && g_car.avoid.state == AVOID_NORMAL)) interval = 20u;  /* 所列条件同时成立时，设置interval，取值为20u。 */
     else if (waiting && now - g_car.avoid.encoder_tick >= retry_ms / CONTROL_PERIOD_MS)  /* 前面分支未命中，所列条件同时成立时。 */
-        interval = 70u;  /* 设置interval，取值为70u。 */
+        /* 左转缺帧时错开电机保活和固定周期查询，给驱动板留出独立应答窗口。 */
+        interval = g_car.avoid.state == AVOID_LEFT && (at8236_requests() & 1u) ? 110u : 70u;
     if (since_request < interval / CONTROL_PERIOD_MS) return 0;  /* 求出判断式，非零才执行分支，返回0。 */
     return !waiting || now != avoid_command_tick || since_request >= 130u / CONTROL_PERIOD_MS;  /* 检查等待状态、指令节拍和查询间隔来决定是否重发。 */
 }
@@ -642,6 +643,8 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     static uint8_t shown_fault = 0;  /* 清零或复位已显示的故障。 */
     const char *ring_event = 0;  /* 清零或复位OLED路线提示。 */
     static uint8_t found_count = 0, was_running = 0;  /* 计算并保存found_count。 */
+    static uint32_t connector_seen_tick;  /* 出岛后普通弯最近一次窄线证据。 */
+    static uint8_t connector_probe;  /* 最近单探头命中位，0表示没有可信记录。 */
     static uint32_t missing_since = 0;  /* 清零或复位开始丢线的节拍。 */
     static uint8_t wide = 0;  /* 清零或复位宽黑区标志。 */
     static int8_t corner = 0, corner_candidate = 0;  /* 计算并保存急弯锁定方向。 */
@@ -1962,14 +1965,34 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             }
             last_steer = steer;  /* 设置上次转向修正，取值为左右轮半差速。 */
         } else {  /* 前面分支未命中。 */
-        /* 宽黑区有线但位置不明确，不能当作全白丢线去旋转搜索。 */
-        if (g_car.sensor.lost) {  /* 丢线状态非零时。 */
-            if (!missing) {  /* 丢线标志为零时。 */
-                missing = 1;  /* 将丢线标志置为1。 */
-                missing_since = g_control_ticks;  /* 设置开始丢线的节拍，取值为累计控制拍数。 */
+        /* 仅在出岛后的普通路段补查被三拍多数滤波漏掉的窄线。
+         * 同一探头在40ms内两次见黑且中排仍居中，才可提前退出搜索。
+         * 不改路口识别使用的位图，避免把单个噪声点当成分叉。 */
+        if (!missing) {
+            connector_probe = 0;
+            connector_seen_tick = g_control_ticks;
+        }
+        if (route == UPPER_IN && (missing || g_car.sensor.lost) && !filter_old_entry &&
+            !rejoining && !obstacle_nearby && mid_valid && abs_i16(mid_error) <= 50 &&
+            (!physical_mask || physical_mask == front_sample_now)) {
+            uint8_t probe = front_sample_now;
+            if (probe && !(probe & (probe - 1u))) {
+                if (connector_probe == probe && g_control_ticks - connector_seen_tick <= 40u/CONTROL_PERIOD_MS) {
+                    sensor_select(&g_car.sensor,probe);
+                    direction = probe == 4u ? 0 : (probe & 3u) ? -1 : 1;
+                    found_count = TURN_CENTER_CONFIRM - 1u;
+                }
+                connector_probe = probe;
+                connector_seen_tick = g_control_ticks;
+            } else if (probe) connector_probe = 0;
+        } else connector_probe = 0;
+        if (g_car.sensor.lost) {
+            if (!missing) {
+                missing = 1;
+                missing_since = g_control_ticks;
             }
-            found_count = 0;  /* 清零或复位found_count。 */
-        } else if (missing) {  /* 前面分支未命中，丢线标志非零时。 */
+            found_count = 0;
+        } else if (missing) {
             if (++found_count >= TURN_CENTER_CONFIRM) {  /* 求出判断式，非零才执行分支。 */
                 missing = 0;  /* 清零或复位丢线标志。 */
                 found_count = 0;  /* 清零或复位found_count。 */
@@ -2003,7 +2026,12 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             } else {  /* 前面分支未命中。 */
                 base = 0;  /* 清零或复位左右轮平均速度目标。 */
                 /* 有方向记忆则保持；无方向时有限时左右扫描，不声称知道线在哪。 */
-                steer = direction ? (int16_t)(-direction * PIVOT_TURN_SPEED) :  /* 按条件选择两个候选值之一，写入左右轮半差速。 */
+                /* 出岛后直角弯可能已转过头。先沿最近方向找，再反扫，
+                 * 总计仍受两秒丢线限制，其他路线保持原来的行为。 */
+                if (route == UPPER_IN && !rejoining && !obstacle_nearby && direction &&
+                    elapsed >= 950u && g_control_ticks - connector_seen_tick > 150u / CONTROL_PERIOD_MS)
+                    steer = (int16_t)(direction * PIVOT_TURN_SPEED);
+                else steer = direction ? (int16_t)(-direction * PIVOT_TURN_SPEED) :  /* 按条件选择两个候选值之一，写入左右轮半差速。 */
                     (int16_t)((((elapsed - 300u) / 400u) & 1u) ?
                               -PIVOT_TURN_SPEED : PIVOT_TURN_SPEED);  /* 借助符号选择原地转向方向。 */
             }
@@ -2592,6 +2620,8 @@ int main(void)  /* 接口用途：运行固件主循环。 */
 
             query_pending = encoder_query_due(last_tick, encoder_request_tick);  /* 判定是否到达下一次编码器查询时刻，写入query_pending。 */
         } else if (query_pending && control_ms <= CONTROL_PERIOD_MS - 4u &&
+                   /* 轮令约占3 ms。避障连续换速时若不得不同拍查询，先留出串口帧间隔。 */
+                   (!avoid_can_wait_encoder(g_car.avoid.state) || avoid_command_tick != last_tick || control_ms >= 5u) &&
                    at8236_tx_ready()) {  /* 前面分支未命中，所列条件同时成立时。 */
             /* 先发轮速，约 3 ms 后 DMA 空闲时再发查询。预留完整的发送时间，
              * 防止另一条长报文跨到下一拍，阻塞电机更新。 */

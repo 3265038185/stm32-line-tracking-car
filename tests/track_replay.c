@@ -576,6 +576,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         avoid_init(&a);mid_valid=1;mid_mask=6;mid_error=0;s.raw=8;  /* 清空绕障状态并标记距离未知，将中排线形有效标志置为1，设置中排四路位图，取值为6，清零或复位中排横向偏差，设置探头位图，取值为8。 */
         assert(avoid_step(&a,1,2,0,&s,&l,&r) && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
         assert(avoid_step(&a,2,2,0,&s,&l,&r) && a.state==AVOID_LEFT);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(avoid_step(&a,24,20,0,&s,&l,&r) && !l && !r);
+        ++total_frame;  /* 停稳后收到新累计帧，才允许左转。 */
         assert(avoid_step(&a,25,20,0,&s,&l,&r) && l<0 && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
         avoid_init(&a); a.state=AVOID_INWARD;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为右转回线。 */
         assert(avoid_step(&a,40,5,1,&s,&l,&r) && !l && !r && a.state==AVOID_FAILED);  /* 校验模拟结果，不满足条件时报告失败。 */
@@ -632,6 +634,31 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(g_car.avoid.state==AVOID_CONFIRM);  /* 校验模拟结果，不满足条件时报告失败。 */
         next_echo=13;run(2,6,1);  /* 设置下一回波，取值为13，调用 run。 */
         assert(g_car.avoid.state==AVOID_LEFT);  /* 校验模拟结果，不满足条件时报告失败。 */
+    } else if (!strcmp(argv[1],"left-query")) {
+        g_car.avoid.state=AVOID_LEFT;
+        g_car.avoid.encoder_tick=100;
+        avoid_command_tick=120;
+        encoder_requests=0;
+        assert(!encoder_query_due(120,113));  /* 避开本拍刚发的停车命令。 */
+        assert(encoder_query_due(121,113));
+        ++encoder_requests;
+        assert(!encoder_query_due(128,121) && encoder_query_due(132,121));
+        ++encoder_requests;
+        assert(encoder_query_due(139,132));
+    } else if (!strcmp(argv[1],"left-link")) {
+        /* S2 起步必须等真实帧。掉帧停止、短断恢复、断线锁停分别验证。 */
+        avoid_t a,disconnected; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_LEFT; a.settling=1;
+        a.entered=a.encoder_tick=100; a.encoder_frame=total_frame;
+        assert(avoid_step(&a,125,-1,1,&s,&l,&r) && !l && !r && a.settling);
+        ++total_frame;
+        assert(avoid_step(&a,128,-1,1,&s,&l,&r) && l<0 && r>0);
+        assert(avoid_step(&a,153,-1,1,&s,&l,&r) && !l && !r);
+        disconnected=a;
+        assert(avoid_step(&disconnected,528,-1,1,&s,&l,&r) && !l && !r &&
+               disconnected.failed_stage==AVOID_LEFT && !strcmp(disconnected.failure,"NO ENC"));
+        ++total_frame;
+        assert(avoid_step(&a,160,-1,1,&s,&l,&r) && l<0 && r>0);
     } else if (!strcmp(argv[1],"inward-query")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         g_car.avoid.state=AVOID_INWARD;  /* 设置运行阶段，取值为右转回线。 */
         g_car.avoid.encoder_tick=100;  /* 设置最近有效编码器帧时刻，取值为100。 */
@@ -705,7 +732,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(a.failed_stage==AVOID_INWARD && !strcmp(a.failure,"NO MOVE R") && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "smooth-offset")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;  /* 声明a，计算并保存s，声明左、右。 */
-        avoid_init(&a); a.state=AVOID_LEFT; a.heading_rad=a.leg_angle;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为左转避障，设置相对原道的航向角，取值为绕障斜行角度。 */
+        avoid_init(&a); a.state=AVOID_LEFT; a.heading_rad=a.leg_angle; a.encoder_tick=30;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为左转避障，设置相对原道的航向角，取值为绕障斜行角度。 */
         assert(avoid_step(&a,30,-1,1,&s,&l,&r) && a.state==AVOID_OFFSET);  /* 校验模拟结果，不满足条件时报告失败。 */
         assert(avoid_step(&a,35,-1,1,&s,&l,&r) && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
         ++total_frame;  /* 有效累计帧计数加一。 */
@@ -1609,6 +1636,22 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(stage()==5);  /* 校验模拟结果，不满足条件时报告失败。 */
         /* 出口中央、旧圆弧左一/左二、全白交替：不应重新给左转轮差。 */
         assert(ring_label && !strncmp(ring_label,"RING OUT",8));  /* 校验模拟结果，不满足条件时报告失败。 */
+        if (!strcmp(argv[1],"connector-sweep") || !strcmp(argv[1],"connector-blink")) {
+            run(4,6,130); advance_mm(150); run(4,6,20);
+            assert(stage()==5 && !strncmp(ring_label,"LINE OK",7));
+            run(2,6,10);
+            if (!strcmp(argv[1],"connector-blink")) {
+                /* 交替见线与漏读持续超过旧超时，中排仍居中。 */
+                for(i=0;i<80;i++){ run(0,6,2); run(2,6,1); }
+                run(4,6,50);
+                assert(!message && wheel[0]>0 && wheel[1]>0);
+            } else {
+                run(0,0,75); assert(!message && wheel[1]>wheel[0]);
+                run(0,0,70); assert(!message && wheel[1]<wheel[0]);
+                run(0,0,70); assert(message && !strcmp(message,"LOST LINE") && !wheel[0] && !wheel[1]);
+            }
+            return 0;
+        }
         if (!strcmp(argv[1],"front-handoff")) {  /* 检查括号内判据的反向结果。 */
             run(6,0,170);  /* 调用 run。 */
             assert(!strncmp(ring_label,"LINE OK",7));  /* 校验模拟结果，不满足条件时报告失败。 */

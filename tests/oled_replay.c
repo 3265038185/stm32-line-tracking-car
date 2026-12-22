@@ -71,6 +71,17 @@ int main(void)  /* 接口用途：运行固件主循环。 */
     oled_show_avoid_fault("NO ENC",6,10,2,99,1,-105,105);  /* 更新显示 oled_show_avoid_fault。 */
     flush_screen();  /* 调用 flush_screen。 */
     assert(!memcmp(visible[0],"V3 S6 NO ENC ",13));  /* 校验模拟结果，不满足条件时报告失败。 */
+    /* 不能只核对显存文字。字体表中缺少字符时会在真屏上留空。 */
+    assert(font_index('Q')!=font_index(' ') && font_index('F')!=font_index(' '));
+    assert(!memcmp(visible[1],"Q10 F2 ",7) && !memcmp(visible[3],"UART ERR ",9));
+    oled_show_avoid_fault("NO ENC",2,0,0,0,0,0,0);
+    flush_screen(); assert(!memcmp(visible[3],"NO POLL ",8));
+    oled_show_avoid_fault("NO ENC",2,39,0,0,0,0,0);
+    flush_screen(); assert(!memcmp(visible[3],"NO DATA ",8));
+    oled_show_avoid_fault("NO ENC",2,39,0,55,0,0,0);
+    flush_screen(); assert(!memcmp(visible[3],"NO TOTAL ",9));
+    oled_show_avoid_fault("NO ENC",2,39,3,209,0,0,0);
+    flush_screen(); assert(!memcmp(visible[3],"DATA LOST ",10));
     oled_show_status("STOP","END");  /* 提交两行状态文字。 */
     flush_screen();  /* 调用 flush_screen。 */
     assert(!memcmp(visible[0],"STOP ",5) && visible[2][0]==' ');  /* 校验模拟结果，不满足条件时报告失败。 */

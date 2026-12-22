@@ -69,6 +69,10 @@ static const uint8_t FONT5X7[][5] = {  /* 计算并保存FONT5X7[][5]。 */
     {0x00,0x44,0x7d,0x40,0x00}, /* i */
     {0x7c,0x08,0x04,0x04,0x78}, /* n */
     {0x0c,0x52,0x52,0x52,0x3e}, /* g */
+    {0x3E,0x41,0x51,0x21,0x5E}, /* Q 查询次数 */
+    {0x7F,0x09,0x09,0x09,0x01}, /* F 有效累计帧 */
+    {0x63,0x14,0x08,0x14,0x63}, /* X */
+    {0x07,0x08,0x70,0x08,0x07}, /* Y */
 };
 
 /* OLED 初始化成功后才允许后续刷新；失败时彻底停用，避免阻塞主循环。 */
@@ -112,6 +116,10 @@ static uint8_t font_index(char c)  /* 接口用途：把待显示字符映射到
         case 'i': return 41;  /* 处理'i'，返回41。 */
         case 'n': return 42;  /* 处理'n'，返回42。 */
         case 'g': return 43;  /* 处理'g'，返回43。 */
+        case 'Q': return 44;
+        case 'F': return 45;
+        case 'X': return 46;
+        case 'Y': return 47;
         default:  return 12;   /* 未知字符按空格 */
     }
 }
@@ -301,6 +309,8 @@ void oled_show_avoid_fault(const char *reason, uint32_t stage,
 {
     char line[22], *p;  /* 声明line[22]、p。 */
     if (!s_oled_ready) return;  /* s_oled_ready为零时，结束本次调用，控制权交还调用者。 */
+    /* 后面会逐字符移动 reason 指针，先保存判断结果。 */
+    uint8_t no_encoder = strcmp(reason, "NO ENC") == 0;
     oled_clear();  /* 清除待显示的文字。 */
     p = line; *p++ = 'V'; *p++ = '3'; *p++ = ' '; *p++ = 'S';  /* 设置p，取值为黑线，p加一，p加一，p加一，p加一。 */
     p = append_num(p, stage > 99u ? 99u : stage); *p++ = ' ';  /* 将十进制数追加到显示文本，写入p，p加一。 */
@@ -312,6 +322,13 @@ void oled_show_avoid_fault(const char *reason, uint32_t stage,
     p = line; *p++ = 'B'; p = append_num(p, bytes > 9999u ? 9999u : bytes);  /* 设置p，取值为黑线，p加一，将十进制数追加到显示文本，写入p。 */
     *p++ = ' '; *p++ = 'E'; p = append_num(p, errors > 9999u ? 9999u : errors);  /* p加一，p加一，将十进制数追加到显示文本，写入p。 */
     *p = 0; set_line(2, line);  /* 清零或复位p，保存新文字并用空格覆盖旧尾部。 */
+    /* 缺帧停车时轮令通常已经是零。显示本阶段的通信证据，
+     * 不把查询已发出当作对端收到了命令，也不把单个错误断定为断线。 */
+    if (no_encoder) {
+        set_line(3, !queries ? "NO POLL" : errors ? "UART ERR" :
+                    !bytes ? "NO DATA" : !frames ? "NO TOTAL" : "DATA LOST");
+        return;
+    }
     p = line; *p++ = 'L'; p = append_signed(p, left);  /* 设置p，取值为黑线，p加一，为负数补上符号再追加数值，写入p。 */
     *p++ = ' '; *p++ = 'R'; p = append_signed(p, right);  /* p加一，p加一，为负数补上符号再追加数值，写入p。 */
     *p = 0; set_line(3, line);  /* 清零或复位p，保存新文字并用空格覆盖旧尾部。 */
