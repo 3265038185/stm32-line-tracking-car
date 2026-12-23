@@ -267,6 +267,54 @@ static void check_finish_distance(void)  /* 接口用途：调用 check_finish_d
 }
 
 #ifndef LAP_REPLAY  /* 完整赛道计时仿真复用以上传感器和串口，不重复引入程序入口。 */
+/* 按上一拍实际发给 AT8236 的轮令推进编码器。每 100 ms 回一帧，速度响应时间为 80 ms。
+ * late 模拟前半段完全没有回包，tilt 每 240 ms 在左右内侧探头之间轻扫 40 ms。 */
+static void launch_replay(int tilt, int late, int one_wheel, double gain)
+{
+    double v[2] = {0}, ticks[2] = {0};
+    unsigned t, j, reached = 0;
+    int mean = 0;
+    for (t = 0; t < 500; ++t) {
+        int front = 4, previous = mean;
+        for (j = 0; j < 2; ++j) {
+            v[j] += (wheel[j] * gain - v[j]) / 9.0;  /* 10 / (80 + 10) 为一阶响应系数。 */
+            ticks[j] += v[j] * 0.01 * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;
+        }
+        if (t % 10 == 0 && (!late || t >= 310)) {
+            s_encoder_total[AT8236_CH_FL] = (int32_t)ticks[0];  /* 左轮正计数。 */
+            s_encoder_total[AT8236_CH_FR] = one_wheel ? 0 : -(int32_t)ticks[1];  /* 右轮反计数或受阻。 */
+            ++total_frame;
+        }
+        if (tilt && t % 24 < 4) front = t / 24 % 2 ? 2 : 8;
+        if (tilt && t % 96 == 17) front = 0;  /* 两探头间的一拍漏检。 */
+        if (t >= 200 && t < 220) front = 31;  /* 第一次下十字。 */
+        run(front, 6, 1);
+        mean = (wheel[0] + wheel[1]) / 2;
+        if (mean >= 220 && !reached) reached = t;
+        assert(mean >= 0 && mean <= (int)PACE_MEAN_COMMAND);
+        if (t < 190) assert(mean <= previous + (int)PACE_STEP_COMMAND + 1);  /* 保留一格串口取整余量。 */
+        if (one_wheel || (late && t < 310)) {
+            assert(!g_car.pace.gain_milli && mean <= (int)PACE_LEARN_COMMAND);
+            if (t == 300) assert(mean >= (int)PACE_FORK_MM_S - 2 && mean <= (int)PACE_FORK_MM_S);
+        }
+        if (!late && !one_wheel && gain < 0.4 && t >= 185)
+            assert(mean >= 215);  /* 快速恢复匀速，十字前后不应突然掉回标定速度。 */
+    }
+    assert(stage() == 1 && !message);
+    if (!tilt && !late && !one_wheel)
+        assert(reached && reached - g_car.pace.start_tick + 1u <= 90u);  /* 本模型居中发车后0.9秒内达到220。 */
+    if (one_wheel) { assert(g_car.pace.first_gain_ms == 0); return; }
+    assert(g_car.pace.first_gain_ms >= (late ? 2600u : 350u));
+    assert(g_car.pace.first_gain_ms <= (late ? 3500u : 1100u));
+    assert(abs((int)g_car.pace.gain_milli - (int)(gain * 1000)) <= 25);
+    if (gain > 0.8) {
+        assert(!reached && mean <= (int)(PACE_FORK_MM_S / gain) + 5);  /* 快底盘须遵守路段速度。 */
+    } else {
+        assert(reached && reached <= (late ? 430u : 170u));
+        assert(mean >= (int)PACE_MEAN_COMMAND - 3);
+    }
+}
+
 int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
 {
     int inner, before, i;  /* 本句完成前面启动的计算或调用。 */
@@ -274,6 +322,23 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
     pid_init(&g_car.pid);  /* 装入Q8增益并复位控制器。 */
     track_init(&g_car.track);  /* 清除上一次运行记录。 */
     avoid_init(&g_car.avoid);  /* 清空绕障状态并标记距离未知。 */
+    /* 下列用例必须从未起步的状态开始，不能先预跑120拍。 */
+    if (!strcmp(argv[1],"launch-center")) { launch_replay(0,0,0,.32); return 0; }
+    if (!strcmp(argv[1],"launch-trim")) { launch_replay(1,0,0,.32); return 0; }
+    if (!strcmp(argv[1],"launch-late")) { launch_replay(1,1,0,.32); return 0; }
+    if (!strcmp(argv[1],"launch-stall")) { launch_replay(1,0,1,.32); return 0; }
+    if (!strcmp(argv[1],"launch-fast")) { launch_replay(1,0,0,.90); return 0; }
+    if (!strcmp(argv[1],"launch-cross")) {
+        run(6,6,160);  /* 发车后从未单独压到中央，中央和左二始终同时见黑。 */
+        before = (wheel[0] + wheel[1]) / 2;
+        assert(before >= (int)PACE_LEARN_COMMAND - 2);
+        for (i=0; i<15; ++i) {
+            run(31,6,1);  /* 整排突变为全黑时，不能退回起步第一拍。 */
+            assert(wheel[0] == wheel[1] && abs(wheel[0] - before) <= 2);
+        }
+        assert(stage()==1 && !g_car.pace.gain_milli);
+        return 0;
+    }
     run(4, 6, 120);  /* 调用 run。 */
     if (!strcmp(argv[1],"s4-open-side")) {
         avoid_t a; sensor_t line={0}; int16_t l,r;
@@ -850,10 +915,11 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         record_motion(0,0,0,5);
         record_motion(900,900,4,5);
         capture_serial=1;
+        g_car.pace.first_gain_ms = 810;
         bluetooth_command("MOTION");
         while (!bluetooth_tx_empty()) tx_ready();
         assert(strstr(serial_output," STEP=674 ") && strstr(serial_output," R=5 S=4 F=2 FROM=340,346 TO=328,-328 "));
-        assert(g_car.avoid.state==AVOID_PARALLEL && strstr(serial_output," STALE=0 MISS=0"));
+        assert(g_car.avoid.state==AVOID_PARALLEL && strstr(serial_output," STALE=0 MISS=0 G_MS=810\r\n"));
     } else if (!strcmp(argv[1], "near-limits")) {
         /* 超声波由远到近，物理速度上限必须单调下降。 */
         int cm;

@@ -148,6 +148,7 @@ static void bluetooth_command(char *cmd)  /* 接口用途：处理调试串口 b
         bluetooth_send_str(","); bluetooth_send_signed(m->to_r);
         bluetooth_send_str(" STALE="); bluetooth_send_num(g_car.pace.stale_events);
         bluetooth_send_str(" MISS="); bluetooth_send_num(g_car.missed_ticks);
+        bluetooth_send_str(" G_MS="); bluetooth_send_num(g_car.pace.first_gain_ms);  /* 上电后第一次完成车速标定的发车用时。 */
         bluetooth_send_str("\r\n");
         return;
     }

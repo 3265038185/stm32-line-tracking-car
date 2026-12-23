@@ -1014,12 +1014,13 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         if (reached) oled_show_result(g_car.track.finish_time_ms, g_car.track.finish_dist_mm, g_car.pace.gain_milli);  /* 仅正常到达才显示成绩。 */
         return;  /* 结束本次调用，控制权交还调用者。 */
     }
-    /* 进入十字前记录普通循迹的车身前进量，左右等速穿越，不强推到480。 */
-    if (route == START_X && !crossing && !leaving_loop &&
-        !approach_ticks && !obstacle_nearby && !rejoining &&
-        previous_left > 0 && previous_right > 0 &&
-        (front_sample_now == 4u || center_to_black || !pass_speed))  /* 所列条件同时成立时。 */
-        pass_speed = (previous_left + previous_right) / 2;  /* 计算并保存pass_speed。 */
+    /* 首个十字沿用最近的前进目标。中央可能一直和相邻路同时见黑，
+     * 若只在中央单独见黑时更新，穿越速度可能一直等于起步第一拍。
+     * 保存限速前的目标，交给同一个 pace_drive 限速，避免出十字时重复收速。 */
+    if (route == START_X && !crossing && !leaving_loop && !missing && !corner &&
+        !approach_ticks && !obstacle_nearby && !rejoining && g_car.avoid.state == AVOID_NORMAL &&
+        previous_left > 0 && previous_right > 0)
+        pass_speed = (previous_left + previous_right) / 2;  /* 相加再平分，去掉差速。 */
     /* 避障须在分叉计数、终点识别和丢线计时之前接管。绕行时仍采集两排
      * 探头、里程和遥测，但轮子在白地上的时间不计入正常循迹的丢线超时。 */
     if (!fault && g_car.track.state == RUN_LINEFOLLOW &&
@@ -2485,15 +2486,28 @@ publish_wheels:
     if (!stop && !fault && state == RUN_LINEFOLLOW) {
         pace_mode = PACE_FOLLOW;
         if (!obstacle_nearby && !rejoining && !approach_object && route != FINISH_BLOCK) {
-            if (!sampled_mask || missing || hold_output)
+            uint8_t launch = route == START_X || route == LOWER_FIRST;  /* 起点至首处分叉，含下十字两侧。 */
+            if (!sampled_mask || missing || hold_output || (launch && !front_sample_now)) {
                 pace_mode = PACE_GAP;
-            else if (!corner && !fork && !crossing && !wide && !exit_guard && !leaving_loop &&
-                     !filter_old_entry && !g_car.avoid.handoff_guard &&
-                     physical_mask == 4u && front_sample_now == 4u &&
-                     (!mid_valid || abs_i16(mid_error) <= 50) &&
-                     (route == START_X || route == LOWER_FIRST ||
-                      (route == UPPER_IN && connector_line_seen && !junction_slow_ticks)))
-                pace_mode = PACE_STRAIGHT;  /* 只在可信窄线上学习车速，不把转向误差学进G。 */
+                g_car.pace.launch_gap = launch;  /* 即便这一拍刚算出G，发车直道漏线期间也不提速。 */
+            }
+            if (!corner && !fork && !crossing && !wide && !exit_guard && !leaving_loop &&
+                !filter_old_entry && !g_car.avoid.handoff_guard) {
+                uint8_t seen = sampled_mask | front_sample_now;  /* 原始或滤波任一看见外沿、分叉，都停止放宽标定。 */
+                if (pace_mode != PACE_GAP && physical_mask == 4u && front_sample_now == 4u &&
+                    (!mid_valid || abs_i16(mid_error) <= 50) &&
+                    (launch || (route == UPPER_IN && connector_line_seen && !junction_slow_ticks)))
+                    pace_mode = PACE_STRAIGHT;  /* 长直道仍用两排居中的严格条件更新已有标定。 */
+
+                /* 窄线常在中央和左二、右二之间跳动。仅在首次标定时容忍短时修正。
+                 * 全白只允许延续已有采样窗口。寻线、限速和分叉判断照常执行。 */
+                if (launch && !g_car.pace.gain_milli && !fork_preview &&
+                    !(seen & 17u) && (seen & 10u) != 10u &&
+                    front_center_age <= 80u / CONTROL_PERIOD_MS &&
+                    (pace_mode != PACE_GAP ||
+                     (g_car.pace.learning && front_center_age <= 40u / CONTROL_PERIOD_MS)))
+                    g_car.pace.launch_line = 1u;  /* 还须通过实际轮令和双轮脉冲检查。 */
+            }
         }
 
         /* 第一处分叉前慢慢收速。前排不能清楚区分两个入口时，不靠加速闯过去。 */

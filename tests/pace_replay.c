@@ -53,6 +53,28 @@ static void calibration(unsigned invert_left, unsigned invert_right)
     assert(!p.left && !p.right);
 }
 
+/* 速度标定恰在两探头之间完成，不应一边漏线一边提速，也不应每拍丢一格。 */
+static void launch_gap(void)
+{
+    pace_t p={0};
+    unsigned t;
+    p.left=p.right=159;
+    p.gain_milli=320;
+    for (t=0;t<20;++t) {
+        p.launch_gap=1;
+        pace_drive(&p,t,PACE_GAP,285,285);
+        assert(p.left==159 && p.right==159 && !p.launch_gap && !p.steady);
+    }
+    pace_drive(&p,t++,PACE_STRAIGHT,285,285);  /* 再次见线才允许继续按斜坡提速。 */
+    assert(p.left>159 && p.left<=159+(int)PACE_STEP_COMMAND);
+    p.launch_gap=1;
+    pace_drive(&p,t++,PACE_GAP,100,100);  /* 寻线主动收速立即生效。 */
+    assert(p.left==100 && p.right==100);
+    p.launch_line=1;
+    pace_drive(&p,t,PACE_STANDARD,0,0);
+    assert(!p.left && !p.right && !p.launch_line && !p.steady);
+}
+
 static void mode_changes(void)
 {
     pace_t p={0};
@@ -162,6 +184,7 @@ int main(void)
     pace_t p={0};
     unsigned i;
     for (i=0;i<4;++i) calibration(i&1u,i&2u);
+    launch_gap();
     mode_changes();
     geometry();
     avoidance();

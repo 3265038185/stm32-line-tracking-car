@@ -33,6 +33,7 @@ static void learn_speed(pace_t *p, uint32_t now, uint32_t fl, uint32_t fr)
     }
     if (p->learning == 1u) {
         if (dt < 150u) return;  /* 滤掉刚进入匀速档时的速度滞后。 */
+        p->learn_cmd = (uint16_t)mean;  /* 等待期间可能补齐了末几格轮令，用测量开始时的值计算G。 */
         p->learn_l = fl;  /* 从新回包取出起点，之前的滑行不参与计算。 */
         p->learn_r = fr;  /* 同时记录另一侧，便于排除单轮受阻。 */
         p->learn_tick = now;
@@ -52,6 +53,7 @@ static void learn_speed(pace_t *p, uint32_t now, uint32_t fl, uint32_t fr)
         (2ull * ENCODER_COUNTS_PER_WHEEL_REV * dt * p->learn_cmd));
     if (gain < PACE_GAIN_MIN || gain > PACE_GAIN_MAX) return;  /* 超出可信范围，拒绝用异常低速放大轮令。 */
     p->forward_l = sign_l; p->forward_r = sign_r;  /* 只有双轮速度合理的直行才可辨识各侧的计数方向。 */
+    if (!p->gain_milli) p->first_gain_ms = pace_elapsed_ms(p, now);  /* 只记录第一次，以后更新G不改这个时间。 */
     if (!p->gain_milli || gain > p->gain_milli)
         p->gain_milli = (uint16_t)gain;  /* 车比预计快时，立即修正，防止再加速。 */
     else if (gain * 4u >= p->gain_milli * 3u && mean < DRIVER_COMMAND_LIMIT * 4u / 5u)
@@ -240,10 +242,20 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
                 if (!cm && mode != PACE_GAP && last > limit + PACE_STEP_COMMAND)
                     limit = last - PACE_STEP_COMMAND;
                 if (limit > last + PACE_STEP_COMMAND) limit = last + PACE_STEP_COMMAND;
+                if (p->launch_gap && last && limit > last) limit = last;  /* 漏线时只允许保持或收速。 */
             }
             /* 两侧同时缩放，不能把外轮单独削平，否则实际转弯半径会变大。 */
-            if (scale * (uint32_t)sum > limit * 2u * ONE_Q8)
+            if (scale * (uint32_t)sum > limit * 2u * ONE_Q8) {
                 scale = limit * 2u * ONE_Q8 / (uint32_t)sum;
+                /* Q8和轮令连续向下取整会把发车的5格加速折成3～4格，漏线时
+                 * 反复用上一拍作上限还会每拍掉一格。仅在两轮等速且不超限时补偿。
+                 * 到达标定匀速段就沿用普通缩放，避免过十字时切换两种舍入方式。 */
+                if (left == right && (p->launch_gap ||
+                    (p->launch_line && mode == PACE_STRAIGHT &&
+                     cap == PACE_ROAD_MM_S && limit < PACE_LEARN_COMMAND)) &&
+                    (scale + 1u) * (uint32_t)left / ONE_Q8 <= limit)
+                    scale++;
+            }
         }
         if (mode == PACE_AVOID) {
             uint32_t previous = magnitude(p->left) > magnitude(p->right) ? magnitude(p->left) : magnitude(p->right);
@@ -257,6 +269,16 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
     p->right = (int16_t)((int32_t)right * (int32_t)scale / 256);
     p->steady = mode == PACE_STRAIGHT && p->left >= 145 && p->right >= 145 &&
                 magnitude(p->left - p->right) <= 35u;
+    if (p->launch_line && p->left > 0 && p->right > 0) {
+        /* 未标定过下十字后平均轮令只有约104，永远达不到上面两侧各145的门槛。
+         * 在接近当前限速值时开始等电机稳定，允许的8格偏差与 learn_speed 一致。
+         * 左右轮令偏离均值各不超过15%，脉冲仍须通过 learn_speed 的双轮一致性检查。 */
+        uint32_t mean = (uint32_t)(p->left + p->right) / 2u;
+        uint32_t target = cap == PACE_FORK_MM_S ? cap : PACE_LEARN_COMMAND;
+        p->steady = mean + 8u >= target && mean <= target &&
+                    magnitude(p->left - p->right) * 10u <= mean * 3u;
+    }
+    p->launch_line = p->launch_gap = 0u;  /* 每拍重新核实路段，不能把起步许可带入弯道或避障。 */
     if (!p->steady) p->learning = 0u;  /* 入弯后丢弃未完成的标定窗口。 */
 }
 

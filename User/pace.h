@@ -27,6 +27,8 @@ typedef struct {
     uint8_t learning;             /* 0 未采集，1 等待轮速稳定，2 测距中。 */
     uint8_t valid_motion;         /* 新帧中至少一个车轮有实际进展。 */
     uint8_t steady;               /* 上一拍有无足够稳定的直线证据。 */
+    uint8_t launch_line;          /* 发车直道允许首次标定和等速起步取整补偿，不影响路线选择。 */
+    uint8_t launch_gap;           /* 发车直道暂时漏线，已在前进时不继续抬高均速。 */
     uint8_t approach_cm;          /* 本拍正前方障碍距离，0表示不启用接近限速。 */
     uint16_t stale_events;        /* 运动中编码器回包超时的次数，同一次断帧仅计一次。 */
     uint8_t edge_ticks, edge_mask;  /* 仅对持续压住同一外沿的情形允许转入原来的急转。 */
@@ -34,6 +36,7 @@ typedef struct {
     uint8_t trim_ticks;   /* 内侧探头连续偏移时长，防止小抖动触发大转向。 */
     uint8_t started;              /* 只有第一次给出非零轮令时启动计时。 */
     uint32_t start_tick;          /* 从发车开始的基准拍，包含避障等待和漏拍。 */
+    uint32_t first_gain_ms;       /* 首次可信G距发车多少毫秒。停车后查 MOTION，0 表示从未标定成功。 */
 } pace_t;
 
 void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old_r, int16_t *left, int16_t *right);
