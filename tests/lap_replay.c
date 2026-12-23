@@ -43,6 +43,12 @@ static void watch_commands(double s)
     static int previous[2];
     static const int bounds[4][2]={{805,1280},{2700,3400},{6500,6850},{7760,8100}};
     int i,side;
+    /* 右转回线交接时观察实际串口帧。方向可以调整，但双轮平均值不能骤降。
+     * 只检查正常前进且前排居中的交接拍，不限制故障或紧急制动。 */
+    if (g_car.avoid.completed && g_car.avoid.state==AVOID_NORMAL &&
+        g_control_ticks==g_car.avoid.handoff_tick && front_bits==4 &&
+        previous[0]>0 && previous[1]>0 && wheel[0]>0 && wheel[1]>0)
+        assert(previous[0]+previous[1]-wheel[0]-wheel[1]<=20);
     for (side=0; side<2; ++side) {
         int step=abs(wheel[side]-previous[side]);  /* 相邻两个10 ms控制拍的单侧指令差。 */
         for (i=0; i<4; ++i)

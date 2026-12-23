@@ -547,7 +547,8 @@ static void send_wheel_command(int16_t left, int16_t right)  /* 接口用途：�
     int16_t delta_l = (int16_t)(left - last_left);  /* 计算并保存delta_l。 */
     int16_t delta_r = (int16_t)(right - last_right);  /* 计算并保存delta_r。 */
 
-    if (!sent ||
+    /* 避障直接写串口，缓存还记着避障之前的轮令。交接前两拍重新同步。 */
+    if (!sent || (g_car.avoid.handoff_guard && g_control_ticks - g_car.avoid.handoff_tick <= 1u) ||
         (left == right && last_left != last_right) ||  /* 回正即发，不能因为两轮各差1格多偏100 ms。 */
         (delta_l < 0 ? -delta_l : delta_l) >= 2 ||
         (delta_r < 0 ? -delta_r : delta_r) >= 2 ||
@@ -1090,6 +1091,11 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                     g_car.pace.road_limit = approach_speed_limit(approach_cm);
             }
             pace_drive(&g_car.pace, g_control_ticks, pace_mode, output_left, output_right);
+            /* S9 找线成功后还会在避障分支发最后一拍。下一拍同样从补偿后轮令接续。 */
+            if (g_car.avoid.state == AVOID_NORMAL && g_car.avoid.handoff_guard) {
+                output_left = g_car.pace.left;
+                output_right = g_car.pace.right;
+            }
             if (entering || previous_left != g_car.pace.left || previous_right != g_car.pace.right ||
                 g_control_ticks - avoid_command_tick >=
                     ((avoid_can_wait_encoder(g_car.avoid.state) && !output_left && !output_right &&
@@ -1127,10 +1133,10 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             return;  /* 结束本次调用，控制权交还调用者。 */
         }
         if (!entering && g_car.avoid.handoff_guard) {  /* 所列条件同时成立时。 */
-            /* avoid_step交还控制权时输出参数可能已清零；循迹斜坡应从
-             * 驱动板上一拍实际收到的轮速接续，避免回线上凭空从零起步。 */
-            output_left = previous_left;  /* 设置左轮输出指令，取值为上拍左轮指令。 */
-            output_right = previous_right;  /* 设置右轮输出指令，取值为上拍右轮指令。 */
+            /* 避障基础轮令还没乘低速补偿。交接时同时对齐斜坡和上一拍参照，
+             * 否则撤掉助力的一拍，两侧会一起降速，再从较低的速度重新爬升。 */
+            output_left = previous_left = g_car.pace.left;
+            output_right = previous_right = g_car.pace.right;
             rejoining = 1;
             return_origin_mm = g_car.odom.distance_mm;
             align_after_return = from_back && g_car.avoid.signed_feedback == 3u &&
@@ -2501,6 +2507,19 @@ publish_wheels:
         pace_bend(&g_car.pace, physical_mask, route == LOWER_OUT, previous_left, previous_right,
                   &output_left, &output_right);  /* 先调整转弯半径，再统一换算两侧速度。 */
     } else g_car.pace.edge_ticks = 0u;  /* 遇到其他线形时不沿用上个急弯的计时。 */
+    /* 回线已居中时，保持刚才的前进量，允许继续纠偏。只补回被交接限速
+     * 压掉的部分，不抬高正常巡航上限。侧探头见线、丢线、近障立即让出控制。 */
+    if (rejoining && !stop && !fault && state == RUN_LINEFOLLOW &&
+        !obstacle_nearby && !approach_object && !missing && !corner && !crossing &&
+        physical_mask == 4u && front_sample_now == 4u &&
+        output_left > 0 && output_right > 0) {
+        int16_t mean = (previous_left + previous_right) / 2;
+        int16_t lift = mean - (output_left + output_right) / 2;
+        if (mean > BASE_SPEED_ALIGN && lift > 0) {
+            output_left += lift;
+            output_right += lift;
+        }
+    }
     /* 回线时车头已在中线上，车身还会有少量右偏。直接改成等速直行会再次扫过
      * 两探头间的空隙。用轮距和前伸量估算回正半差速，随着行程增加逐步减小。
      * 0x1B 是中央以外四路，任意一路见线就让普通循迹选方向。短暂全白仅保留
