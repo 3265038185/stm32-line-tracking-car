@@ -185,6 +185,10 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         int16_t step = 24;  /* 偏到最外侧，优先尽快纠偏。 */
         if (!(mask & 17u) && (ring || diff * wanted >= 0))
             step = 14;  /* 稳定跟弧或同侧细调。过小会让真实弧线频繁扫出探头。 */
+        /* 从左二回到中央时分几拍卸掉附加转向，最终保留圆弧基础差速。
+         * 右偏或仍在急转时按原速度回正，避免拖着过大的旧轮差继续转。 */
+        if (ring && mask == 4u && diff > wanted && diff <= wanted + 40)
+            step = 5;
         if (wanted > diff + step) diff += step;
         else if (wanted < diff - step) diff -= step;
         else diff = wanted;

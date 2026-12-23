@@ -1751,6 +1751,38 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             puts("PASS ring-no-marker");  /* 调用 puts。 */
             return 0;  /* 返回0。 */
         }
+        if (!strcmp(argv[1],"ring-center-arc")) {
+            /* 模拟编码器暂时不更新。中央探头连续压线也不能改成等速直走。 */
+            run(2,6,12);
+            for (i=0;i<65;i++) {
+                run(4,6,1);
+                assert(stage()==4 && wheel[1]-wheel[0]>=50 && !message);
+            }
+            run(18,6,6); run(2,2,20);
+            run(4,6,40);
+            assert(stage()==4 && wheel[1]-wheel[0]>=50);
+            run(18,6,5); run(4,6,20);
+            assert(stage()==5 && wheel[0]==wheel[1] && wheel[0]>0);
+            return 0;
+        }
+        if (!strcmp(argv[1],"rear-right-gap")) {
+            /* 后方交点前只有最右见黑，接着短白。交点确认后右两路交替见线。 */
+            run(2,6,20);
+            for (i=0;i<10;i++) {
+                run(i<6 ? 16 : 0,6,1);
+                assert(stage()==4 && wheel[1]>wheel[0] && !message);
+            }
+            assert(wheel[0]+wheel[1]>=240);  /* 短干扰不能让平均轮令降到找线档。 */
+            run(18,6,5);
+            for (i=0;i<20;i++) {
+                run(i<4 ? 16 : i<8 ? 24 : i<17 ? 8 : 0,0,1);
+                assert(stage()==4 && wheel[1]>wheel[0] && !message);
+            }
+            run(18,6,6); assert(stage()==4);
+            run(2,2,20); run(18,6,5);
+            assert(stage()==5 && !strncmp(ring_label,"RING OUT",8));
+            return 0;
+        }
         run(16,6,4); run(0,6,4); run(14,6,3);  /* 调用 run，调用 run，调用 run。 */
         assert(stage()==4 && !strncmp(ring_label,"RING ARM",8));  /* 校验模拟结果，不满足条件时报告失败。 */
         run(18,6,18); run(0,0,4); run(4,6,5); run(18,6,12);  /* 调用 run，调用 run，调用 run，调用 run。 */

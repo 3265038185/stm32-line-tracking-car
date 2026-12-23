@@ -727,6 +727,8 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     static uint8_t fork_phase, fork_clear_ticks;  /* 跨调用保留分叉阶段、分叉离开确认拍数。 */
     static uint32_t rear_fork_mm;  /* 跨调用保留rear_fork_mm。 */
     static uint8_t rear_arc_seen;  /* 跨调用保留rear_arc_seen。 */
+    static uint8_t rear_right_ticks;  /* 孤立右侧信号与随后短白的连续拍数。 */
+    uint8_t rear_arc_hold = 0;  /* 只在本拍维持左弧。 */
     static uint8_t ring_noise_hold;  /* 跨调用保留ring_noise_hold。 */
     static uint8_t near_lower_tangent;  /* 跨调用保留near_lower_tangent。 */
     static uint8_t entry_crossed_center, opposite_ticks;  /* 入环强转期间记录是否已经扫过中央。 */
@@ -1151,6 +1153,20 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         else if (physical_mask == 18u || physical_mask == 22u)  /* 前面分支未命中，任一条件成立时。 */
             physical_mask &= 6u;  /* 前排滤波后的黑线位图按掩码保留指定位。 */
     }
+    /* 过后方直线时，右一或右二可能单独压住直线，环线落在探头间隙。
+     * 保留 sampled_mask 给记录，选线时按短暂缺线处理，避免锁定右弯或误计分叉。
+     * 左侧或中央一见线即交回原算法，真正的左右分叉仍按原始线形投票。 */
+    if (route == LOWER_OUT && loop_exit_armed && fork_phase != WAIT_FRONT_FORK &&
+        !rejoining && !obstacle_nearby && !(physical_mask & 7u) &&
+        (physical_mask || rear_right_ticks)) {
+        uint8_t window = (fork_phase == CLEAR_REAR_FORK ? 240u : 100u) / CONTROL_PERIOD_MS;
+        if (rear_right_ticks < 255u) rear_right_ticks++;
+        if (rear_right_ticks <= window) {
+            rear_arc_hold = 1;
+            physical_mask = 0;
+            direction = -1;  /* 短白期间继续向左跟弧。 */
+        }
+    } else rear_right_ticks = 0;
     mask = physical_mask;  /* 设置选出的支路线形，取值为前排滤波后的黑线位图。 */
     if (mask == 0x04u) front_center_age = 0;  /* 选出的支路线形等于0x04u时，清零或复位前排中央位置经过时间。 */
     else if (front_center_age < 255u) front_center_age++;  /* 前面分支未命中，前排中央位置经过时间小于255u时，前排中央位置经过时间加一。 */
@@ -2163,7 +2179,13 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     small_loop = (route == UPPER_OUT || loop_tail) && state == RUN_LINEFOLLOW &&
                  !crossing && !leaving_loop && !rejoining && !obstacle_nearby &&
                  !hold_output && !missing && physical_mask && !fault;  /* 计算并保存小圈控速标志。 */
-    if (route == LOWER_OUT && physical_mask &&
+    if (rear_arc_hold && route == LOWER_OUT && !stop && !fault) {
+        /* 按轮距和半径维持基础左弧，保留轮速平滑和丢线超时。 */
+        base = BASE_SPEED_ALIGN;
+        steer = BASE_SPEED_ALIGN * AVOID_TRACK_MM / (2u * LOWER_RING_RADIUS_MM);
+        direct_steer = 1;
+        hold_output = gap_memory_valid = 0;
+    } else if (route == LOWER_OUT && physical_mask &&
         ((fork_phase == CLEAR_REAR_FORK && !(physical_mask & 3u)) ||
          ((!single_line || physical_mask == 4u) &&
           (fork_phase == CLEAR_REAR_FORK || ring_noise_hold || (loop_exit_armed && !near_lower_tangent)))) &&
@@ -2209,7 +2231,9 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         if (direct_steer && !corner && !missing) target = inner_speed && ordinary_arc ? TRACK_SPEED_LIMIT : TRACK_REFERENCE_SPEED;  /* 所列条件同时成立时，设置本阶段目标值，取值为按条件选择两个候选值之一。 */
         switch (zone) {  /* 按当前值分派到对应的 case 分支。 */
         case ZONE_RING:  /* 处理ZONE_RING。 */
-            target = corner ? BRANCH_WHEEL_LIMIT : missing ? SEARCH_WHEEL_LIMIT : RING_REFERENCE_SPEED;  /* 设置本阶段目标值，取值为按条件选择两个候选值之一。 */
+            /* 后方短干扰只隔离方向，保持圆弧滚动。超出保护窗口后恢复找线限速。 */
+            target = corner ? BRANCH_WHEEL_LIMIT :
+                     (missing && !rear_arc_hold) ? SEARCH_WHEEL_LIMIT : RING_REFERENCE_SPEED;  /* 设置本阶段目标值，取值为按条件选择两个候选值之一。 */
             break;  /* 退出本层循环或选择结构。 */
         case ZONE_JUNCTION:  /* 处理ZONE_JUNCTION。 */
             target = TRACK_REFERENCE_SPEED + 35;  /* 计算并保存本阶段目标值。 */
@@ -2457,10 +2481,15 @@ publish_wheels:
         output_left = mean - diff;  /* 计算并保存左轮输出指令。 */
         output_right = mean + diff;  /* 计算并保存右轮输出指令。 */
     }
-    /* 仅在有可信运动反馈的单条窄线上修正差速。稳定跟弧时，滤波结果仍可信，
-     * 原始位图短暂全白或仅在中间相邻探头切换，也可继续一拍。
-     * 最外侧见线、左右内侧同时见线或出口已开放时，仍要求两次读数一致。 */
-    if (g_car.pace.valid_motion &&
+    /* 环内中央单线代表已经对准圆弧。即使编码器两帧之间没有有效运动量、
+     * 已过后方分叉，也按几何半径保留差速。此分支不需要编码器来计算转角。
+     * 已锁定的入环转向、切点预判、真正出岛、避障与停轮仍由各自逻辑接管。 */
+    if (route == LOWER_OUT && physical_mask == 4u && !fork_preview &&
+        !stop && !fault && state == RUN_LINEFOLLOW && !crossing && !leaving_loop &&
+        !wide && !rejoining && !obstacle_nearby && !approach_object && !missing &&
+        !hold_output && !corner && previous_left + previous_right > 0) {
+        pace_bend(&g_car.pace, 4u, 1u, previous_left, previous_right, &output_left, &output_right);
+    } else if (g_car.pace.valid_motion &&  /* 其他线形仍要求有效运动反馈，出口开放后要两次读数一致。 */
         !stop && !fault && !crossing && !leaving_loop && !loop_tail && !wide &&
         !rejoining && !missing && !hold_output && !filter_old_entry && !fork &&
         single_line && (physical_mask == front_sample_now ||
