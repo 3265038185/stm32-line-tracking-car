@@ -992,10 +992,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             turn = turn > 0 ? AVOID_PIVOT_ASSIST : -AVOID_PIVOT_ASSIST;  /* 设置避障半差速，取值为按条件选择两个候选值之一。 */
         else if (mm + 25u >= goal) turn = (turn > 0 ? 1 : -1) * (AVOID_PIVOT_SPEED * 4 / 5);  /* 前面分支未命中，求出判断式，非零才执行分支，按条件选择两个候选值之一，写入避障半差速。 */
     }
-    /* 直行时左轮行程偏大就略减左轮、加右轮，限制无线段的航向漂移。 */
-    /* 前进方向已由编码器标定。接近回正或回切终角时，把角速度
-     * 按剩余角度线性收小，避免一次编码器间隔加电机余转多走十几度。
-     * 低速段仍保留一半以上的原地转向指令，防止内轮克服不了静摩擦。 */
+    /* 接近目标角度时按剩余角度减小差速，预留电机减速距离。 */
     /* 左轮已经报告过反向脉冲，按还差的角度收速，避免到位时从高转速骤停。
      * 没有方向证据或有一侧受阻时保留原来的起转、助力和故障逻辑。 */
     if (a->state == AVOID_LEFT && (a->signed_feedback & 1u) && turn > 0 &&
@@ -1010,6 +1007,16 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (remain > 0.0f && remain < 0.40f)
             turn = (int16_t)(-45.0f - 150.0f * remain);  /* 仍向右转，只减小最后一段的角速度。 */
     }
+    /* 航向随新编码器帧阶梯更新。正常原地转向时，把中等幅度的收速拆到两拍。
+     * 目标已到、故障或刹车会在前面直接返回。大幅收速、受阻助力、换向、近障
+     * 也不插值，防止继续朝旧方向多转。这里 last_r 等于上拍的有符号半差速。 */
+    if (!speed && last_l == -last_r && !a->return_near && a->signed_feedback &&
+        (a->state == AVOID_LEFT || a->state == AVOID_PARALLEL || a->state == AVOID_INWARD) &&
+        last_r >= -AVOID_PIVOT_SPEED && last_r <= AVOID_PIVOT_SPEED && last_r * turn > 0) {
+        int16_t drop = turn > 0 ? last_r - turn : turn - last_r;
+        if (drop > 8 && drop <= 16) turn = (last_r + turn) / 2;
+    }
+    /* 直行时左轮行程偏大就略减左轮、加右轮，限制无线段的航向漂移。 */
     if (speed && !(a->state==AVOID_BACK && a->stripe_state) && a->state != AVOID_SEEK && a->state != AVOID_PARALLEL) {  /* 所列条件同时成立时。 */
         turn = (int16_t)(((int32_t)dl - (int32_t)dr) / 12);  /* 计算并保存避障半差速。 */
         /* 旁通开始时两轮虽已同速，车头仍可能带着前一段的右转惯性。
@@ -1057,8 +1064,8 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
           !a->limit_check && !a->confirm_from_gap) ||
          (a->state == AVOID_PARALLEL && a->side_clear))) {  /* 所列条件同时成立时。 */
         /* S4从斜行切到回正时，原本右轮一拍内由正转变为反转。
-         * 保持两侧同步过渡，S7每拍最多改12格，给低速助力留出余量。前面的零速保护直接返回。 */
-        const int16_t step = a->state == AVOID_PARALLEL ? 20 : 12;
+         * 同步改变两侧的基础轮令，S4 每拍最多改 16 格，S7 最多改 10 格。零速保护直接返回。 */
+        const int16_t step = a->state == AVOID_PARALLEL ? 16 : 10;
         int16_t dl_cmd = *left - last_l, dr_cmd = *right - last_r;  /* 计算并保存dl_cmd。 */
         int16_t peak = dl_cmd < 0 ? -dl_cmd : dl_cmd;  /* 设置peak，取值为按条件选择两个候选值之一。 */
         if (dr_cmd > peak) peak = dr_cmd;  /* dr_cmd超过peak时，设置peak，取值为dr_cmd。 */

@@ -148,6 +148,49 @@ static void avoidance(void)
     assert(!p.left && !p.right);
 }
 
+/* 连续变向时以两侧最终轮令为准。同一序列左右镜像，结果也必须镜像。
+ * 每对目标的和都是301，故意用奇数，防止由整数除法引入反复跳动。 */
+static void steering(void)
+{
+    static const int goals[][2] = {{110,191},{25,276},{-40,341},{184,117},{150,151}};
+    pace_t a={0}, b={0};
+    unsigned k,t;
+    a.left=b.right=150;
+    a.right=b.left=151;
+    for (k=0; k<sizeof(goals)/sizeof(goals[0]); ++k) {
+        int left=goals[k][0], right=goals[k][1];
+        for (t=0;t<65;++t) {
+            int previous=a.right-a.left;
+            int goal=right-left;
+            unsigned step=k==0 ? STEER_TRIM_STEP : k==1 ? STEER_ARC_STEP : STEER_EDGE_STEP;
+            pace_mode_t mode=t==4 ? PACE_GAP : PACE_FOLLOW;
+            a.steer_step=b.steer_step=(uint8_t)step;
+            pace_drive(&a,t,mode,left,right);
+            pace_drive(&b,t,mode,right,left);
+            assert(a.left+a.right==301 && a.left==b.right && a.right==b.left);
+            assert(!a.steer_step && !b.steer_step);  /* 不把这拍的限制留给其他状态。 */
+            assert(abs(a.right-a.left-previous)<=(int)(2*step));
+            assert(abs(goal-a.right+a.left)<=abs(goal-previous));  /* 逼近目标，不反向走。 */
+        }
+        assert(a.left==left && a.right==right);  /* 稳态仍可反转内轮通过急弯。 */
+    }
+    /* 均速突然下调时，不能为了延续上一拍的强转而反转内轮。 */
+    a.left=12; a.right=288; a.steer_step=STEER_TRIM_STEP;
+    pace_drive(&a,65,PACE_FOLLOW,40,40);
+    assert(a.left>0 && a.right>0 && a.left+a.right==80);
+    a.steer_step=STEER_TRIM_STEP;
+    pace_drive(&a,66,PACE_STANDARD,0,0);
+    assert(!a.left && !a.right && !a.steer_step);  /* 急停没有斜坡。 */
+    for (t=0;t<16;++t) {
+        int before=a.right;
+        pace_drive(&a,t,PACE_AVOID,-AVOID_PIVOT_SPEED,AVOID_PIVOT_SPEED);
+        assert(a.left==-a.right && a.right>=before && a.right-before<=(int)PACE_PIVOT_STEP);
+    }
+    assert(a.right==AVOID_PIVOT_SPEED);
+    pace_drive(&a,17,PACE_AVOID,0,0);
+    assert(!a.left && !a.right);
+}
+
 static void geometry(void)
 {
     pace_t p={0};
@@ -187,6 +230,7 @@ int main(void)
     launch_gap();
     mode_changes();
     geometry();
+    steering();
     avoidance();
     p.steady=1;
     pace_sample(&p,10,1,100,0u-100u);

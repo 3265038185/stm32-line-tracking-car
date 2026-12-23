@@ -2247,7 +2247,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
              * 离开转弯或恢复控制时，从新的观测窗口重新判断。 */
             if ((corner || ordinary_arc) && !hold_output && !missing) {  /* 所列条件同时成立时。 */
                 uint32_t now = g_control_ticks, frame = at8236_encoder_frame();  /* 计算并保存当前控制拍。 */
-                int16_t sent_l = output_left, sent_r = output_right;  /* 计算并保存sent_l。 */
+                int16_t sent_l = g_car.pace.left, sent_r = g_car.pace.right;  /* 用上拍限速、平滑后的轮令判断堵转。 */
                 int16_t rear_l = left, rear_r = right;  /* 计算并保存左后轮目标。 */
                 int16_t limit = corner ? BRANCH_WHEEL_LIMIT + TURN_ASSIST_STEP : TRACK_REFERENCE_SPEED;  /* 设置上限，取值为按条件选择两个候选值之一。 */
                 if (!previous_turn) sent_l = sent_r = 0;  /* 上次转向为零时，计算并保存sent_l。 */
@@ -2311,19 +2311,32 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             int16_t old = (output_right - output_left) / 2;  /* 计算并保存原始。 */
             int16_t limit = TRACK_SPEED_LIMIT - SMALL_LOOP_SPEED;  /* 计算并保存上限。 */
             int16_t diff = (right - left) * SMALL_LOOP_GAIN_PCT / 200;  /* 计算并保存半轮差。 */
-            /* A single stripe can span two adjacent probes. Keep curvature
-             * through the overlap instead of alternating pivot and straight. */
-            /* 出口横线经过车头时，中央见黑不能直接清零弯道差速。
-             * 只短暂保留最近实际转向。脱离中央的偏线信号立即优先。 */
+            /* 一条线可能同时压住相邻探头。只有同侧有线且已经转动时，才记住弧度。
+             * 0x03 表示左一、左二，0x18 表示右二、右一，0x04 是中央。 */
             if (single_line && !(physical_mask & 4u) && old &&
                 ((old > 0 && (physical_mask & 3u)) || (old < 0 && (physical_mask & 24u)))) {  /* 所列条件同时成立时。 */
-                bend_trim = old > 0 ? 65 : -65;  /* 设置短时保留的弯道差速，取值为按条件选择两个候选值之一。 */
+                /* 小圈内短暂回中最多保留 86 格，约为内侧探头目标 128 的三分之二。 */
+                bend_trim = old;
+                if (bend_trim > 86) bend_trim = 86;
+                if (bend_trim < -86) bend_trim = -86;
                 bend_tick = g_control_ticks;  /* 设置bend_tick，取值为累计控制拍数。 */
             }
-            if (bend_trim && g_control_ticks - bend_tick <= 150u / CONTROL_PERIOD_MS &&
-                (physical_mask & 4u) &&
-                (physical_mask == 4u || (x_enabled == X_EXIT && exit_scan))) {  /* 所列条件同时成立时。 */
-                diff = bend_trim;  /* 设置半轮差，取值为短时保留的弯道差速。 */
+            /* 对侧见线或转向已经换向时，清除旧弧度，防止下次回中误用。 */
+            if (bend_trim * old <= 0 ||
+                (bend_trim > 0 && (physical_mask & 24u) && !(physical_mask & 3u)) ||
+                (bend_trim < 0 && (physical_mask & 3u) && !(physical_mask & 24u)))
+                bend_trim = 0;
+            if (bend_trim && (physical_mask & 4u) &&
+                (physical_mask == 4u || (x_enabled == X_EXIT && exit_scan))) {
+                /* 入口刚直穿时只短暂延续弧度。已经进入连续跟弧、车轮确实移动时，
+                 * 中央见黑仍可能在弧上，慢慢卸掉旧差速。确认真正出口后跳过此段。 */
+                uint32_t age = (g_control_ticks - bend_tick) * CONTROL_PERIOD_MS;
+                uint32_t fade = loop_tail && g_car.pace.valid_motion ? 300u : 110u;
+                if (age <= 130u) diff = bend_trim;
+                else if (age < 130u + fade)
+                    diff = (int32_t)bend_trim * (int32_t)(130u + fade - age) / (int32_t)fade;
+                else diff = bend_trim = 0;
+                if (abs_i16(diff) > abs_i16(old)) diff = old;  /* 回中只能放松，不能再加力。 */
             } else if (single_line) {  /* 前面分支未命中，单簇窄线标志非零时。 */
                 if (physical_mask == 4u) {  /* 前排滤波后的黑线位图等于4u时。 */
                     diff = abs_i16(old) <= 5 ? 0 : old * 2 / 3;  /* 取绝对值，比较偏差大小时忽略方向，写入半轮差。 */
@@ -2508,6 +2521,24 @@ publish_wheels:
                      (g_car.pace.learning && front_center_age <= 40u / CONTROL_PERIOD_MS)))
                     g_car.pace.launch_line = 1u;  /* 还须通过实际轮令和双轮脉冲检查。 */
             }
+        }
+
+        /* 各路段分别选择转向目标，最后再按上拍真正给出的轮令平滑转向。
+         * 十字强制直穿、切点离环、终点定位、丢线回扫及避障交接都不继承旧转向。 */
+        if (route != FINISH_BLOCK && !tangent_guard && !crossing && !leaving_loop &&
+            !hold_return && !wide && !exit_seek_ticks && !rejoining && !obstacle_nearby &&
+            !fork_preview && !(route == START_X && front_sample_now == 31u)) {
+            /* 17 = 0b10001，表示任一最外探头。比较的是整轮差，160 对应半差速 80。
+             * 急弯回中优先收掉原来的大差速，避免继续压向另一侧。 */
+            if ((sampled_mask & 17u) || (corner && !single_line) ||
+                (abs_i16(g_car.pace.right - g_car.pace.left) > 160 &&
+                 abs_i16(output_right - output_left) < 160))
+                g_car.pace.steer_step = STEER_EDGE_STEP;
+            else if (corner || route == LOWER_OUT || route == UPPER_OUT || loop_tail ||
+                     abs_i16(output_right - output_left) > 80)  /* 半差速超过 40 按持续弯处理。 */
+                g_car.pace.steer_step = STEER_ARC_STEP;
+            else
+                g_car.pace.steer_step = STEER_TRIM_STEP;
         }
 
         /* 第一处分叉前慢慢收速。前排不能清楚区分两个入口时，不靠加速闯过去。 */

@@ -123,7 +123,7 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         p->edge_mask = mask;
         if (p->trim_ticks < 255u) p->trim_ticks++;
         if (p->trim_ticks <= 80u / CONTROL_PERIOD_MS && mean >= 180 && diff >= -60 && diff <= 60) {
-            wanted = sign * ((mask & 4u) ? 18 : 35);
+            wanted = sign * ((mask & 4u) ? 12 : 24);  /* 短偏先轻推，持续超过80 ms再按弯道力度纠偏。 */
             if (diff < wanted - 10) diff += 10;
             else if (diff > wanted + 10) diff -= 10;
             else diff = wanted;
@@ -137,7 +137,9 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
     p->edge_mask = mask;
     if (mask == 1u || mask == 16u) {
         if (p->edge_ticks < 255u) p->edge_ticks++;
-        if (p->edge_ticks >= 250u / CONTROL_PERIOD_MS) return;  /* 长期只见边缘时保留原急转能力。 */
+        /* 轮子和底盘需要时间建立角速度。先让外沿差速生效，持续同侧 320 ms
+         * 仍未找回内侧探头，才交给急转。换侧、回中和停车均不等待。 */
+        if (p->edge_ticks >= 320u / CONTROL_PERIOD_MS) return;
     }
     if (mean <= 0 || (!ring && mask == 4u && !diff && *left == *right)) return;
     if (ring) {
@@ -156,7 +158,8 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         wanted = 0;  /* 已居中，迅速消除旧差速。 */
     } else {
         if (mask & 17u) {
-            limit = 165;
+            /* 还同时压着内侧时，均速分两级收下去，减少外沿反复亮灭引起的顿挫。 */
+            limit = (mask == 1u || mask == 16u) ? 165 : 185;
             wanted = (mask == 1u || mask == 16u) ? 112 : 90;
         } else if (mask & 4u) {
             limit = 265;
@@ -167,7 +170,7 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         }
         /* 从轻微偏移进入持续纠偏时，先保住前进量。只有外沿压线才需要快速减速。 */
         if (mean > limit) {
-            int16_t fall = (mask & 17u) ? 19 : 8;
+            int16_t fall = (mask & 17u) ? 12 : 8;
             mean = mean - limit > fall ? mean - fall : limit;
         }
         else if (speed > mean) mean = speed > mean + 7 ? mean + 7 : speed;
@@ -210,12 +213,47 @@ static uint32_t forward_limit(const pace_t *p, uint32_t speed, uint8_t cm)
     return limit;
 }
 
+/* 只调转向，不重算车速。先等比例限速，再对已经换算好的两轮做等量反向调整。
+ * 一侧加 k、另一侧减 k，轮令之和不变，轮令之差改变 2k。直接用整格计算，
+ * 不把奇数和拆成两个整数均值，以免轮速在相邻两格之间跳动。 */
+static void smooth_steer(pace_t *p, int16_t old_l, int16_t old_r, uint8_t step)
+{
+    int16_t delta, gap, keep;
+    if (!step || p->left + p->right <= 0) return;  /* 停车和原地回扫直接执行。 */
+    delta = (p->right - p->left) - (old_r - old_l);  /* 新旧转向之差，正号为增加左转。 */
+    /* 内轮已经反转时优先向前恢复，防止过弯后仍携带旧方向冲过中线。
+     * 只加快撤销反转，不加快建立新方向。 */
+    if ((old_l < 0 && delta < 0) || (old_r < 0 && delta > 0))
+        step = STEER_EDGE_STEP;
+    gap = (int16_t)(magnitude(delta) / 2u);  /* 两侧各改一半。奇偶性不同会留下半格。 */
+    if (gap <= 2) return;  /* 很小的余量直接消掉，防止舍入后不能回正。 */
+    if (gap > step * 2) keep = gap - step;  /* 大变化分拍完成。 */
+    else keep = gap / 2;  /* 接近目标后，每拍收掉一半余量，及时回正。 */
+    if (delta < 0) keep = -keep;  /* 左右镜像使用同一条曲线。 */
+    /* keep 为正时左轮加速、右轮减速。右轮下限取上一拍、目标和正转最小值中的最小值。
+     * keep 为负时交换左右。若平均速度也在急降，优先守住方向和单轮上限。 */
+    if (keep > 0) {
+        int16_t floor_r = old_r < 1 ? old_r : 1;
+        if (floor_r > p->right) floor_r = p->right;
+        if (keep > p->right - floor_r) keep = p->right - floor_r;
+    } else {
+        int16_t floor_l = old_l < 1 ? old_l : 1;
+        if (floor_l > p->left) floor_l = p->left;
+        if (keep < floor_l - p->left) keep = floor_l - p->left;
+    }
+    if (keep > DRIVER_COMMAND_LIMIT - p->left) keep = DRIVER_COMMAND_LIMIT - p->left;
+    if (keep < p->right - DRIVER_COMMAND_LIMIT) keep = p->right - DRIVER_COMMAND_LIMIT;
+    p->left += keep;
+    p->right -= keep;
+}
+
 void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t right)
 {
     uint32_t peak = magnitude(left) > magnitude(right) ? magnitude(left) : magnitude(right);
     uint32_t scale = ONE_Q8;  /* 256表示保留原轮令，普通循迹只会减小此值。 */
     uint32_t cap = p->road_limit ? p->road_limit : PACE_ROAD_MM_S;
     int32_t sum = left + right;       /* 目标前进量的两倍，差速部分在这里抵消。 */
+    int16_t old_l = p->left, old_r = p->right;  /* 保留上拍左右轮令，供本拍平滑转向。 */
     int32_t prev = p->left + p->right;
     uint8_t cm = p->approach_cm;
     p->road_limit = 0u;
@@ -259,7 +297,8 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
         }
         if (mode == PACE_AVOID) {
             uint32_t previous = magnitude(p->left) > magnitude(p->right) ? magnitude(p->left) : magnitude(p->right);
-            uint32_t next = previous + PACE_AVOID_STEP;
+            uint32_t next = previous + (sum == 0 && peak <= AVOID_PIVOT_SPEED ?
+                                      PACE_PIVOT_STEP : PACE_AVOID_STEP);  /* 原地转向慢起，故障助力仍能快速生效。 */
             if (scale * peak > next * ONE_Q8) scale = next * ONE_Q8 / peak;
         }
     }
@@ -267,6 +306,9 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
     p->scale_q8 = (uint16_t)scale;
     p->left = (int16_t)((int32_t)left * (int32_t)scale / 256);
     p->right = (int16_t)((int32_t)right * (int32_t)scale / 256);
+    if (mode == PACE_FOLLOW || mode == PACE_STRAIGHT || mode == PACE_GAP)
+        smooth_steer(p, old_l, old_r, p->steer_step);  /* 标定和记录都使用最终轮令。 */
+    p->steer_step = 0u;  /* 下一拍重新决定。急停、避障不能沿用普通循迹的余量。 */
     p->steady = mode == PACE_STRAIGHT && p->left >= 145 && p->right >= 145 &&
                 magnitude(p->left - p->right) <= 35u;
     if (p->launch_line && p->left > 0 && p->right > 0) {

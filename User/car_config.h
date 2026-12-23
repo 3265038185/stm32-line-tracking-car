@@ -194,12 +194,18 @@
 #define PACE_APPROACH_MM_S      95u   /* 36厘米处的估速上限。 */
 #define PACE_CONFIRM_MM_S       65u   /* 距离进入复核区时的估速上限。 */
 #define PACE_STEP_COMMAND        5u   /* 正常前进时，每10 ms平均轮令最多增加5。 */
+/* 以下步长均按 10 ms 一拍，约束的是左右轮半差速 (右－左)/2。
+ * 不改变平均前进量。外侧见线时给急弯留下更快响应，避免慢慢推到线外。 */
+#define STEER_TRIM_STEP           5u  /* 内侧短暂偏航，先轻推。 */
+#define STEER_ARC_STEP           10u  /* 转弯、环岛和小圈，持续见线可达到原目标。 */
+#define STEER_EDGE_STEP          14u  /* 外侧已经见线，或急弯回正时及时收掉旧差速。 */
 #define PACE_GAIN_MIN          210u   /* 标定值过小，可能是堵转或编码器参数有误。 */
 #define PACE_GAIN_MAX         1400u   /* 标定值过大，拒收异常样本。 */
 #define PACE_STALE_MS          220u   /* 超过两个正常回包间隔，停止使用过期运动反馈。 */
 #define PACE_AVOID_GAIN        500u   /* 仅对低增益底盘补偿避障低速死区，G达到500时不补偿。 */
 #define PACE_AVOID_MAX_Q8      342u   /* 避障补偿上限342/256，约1.34倍。 */
 #define PACE_AVOID_STEP         14u   /* 左绕或回线重新起步时，每拍单侧峰值最多增加14。 */
+#define PACE_PIVOT_STEP         10u   /* 避障原地转向从静止建立差速，前进和停车另行处理。 */
 #define SMALL_LOOP_INNER_DIFF  128    /* 交叉小圈内侧探头的半差速目标。 */
 #define SMALL_LOOP_FINE_STEP    14    /* 小圈跟弧时每拍的半差速变化上限。 */
 #define DRIVER_COMMAND_LIMIT   480    /* 恢复低速版的单轮绝对上限，AT8236 串口最终限幅。 */

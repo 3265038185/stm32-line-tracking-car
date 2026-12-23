@@ -340,6 +340,29 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         return 0;
     }
     run(4, 6, 120);  /* 调用 run。 */
+    if (!strcmp(argv[1],"smooth-yaw")) {
+        /* 用最终串口帧检查左右短偏。运动数据有效时，轻微偏航不能把匀速变成急转。 */
+        int side, peak[2]={0};
+        g_car.pace.gain_milli=320;
+        run(4,6,40);
+        for (side=0;side<2;++side) {
+            int previous=wheel[1]-wheel[0], sign=side ? -1 : 1;
+            for (i=0;i<20;++i) {
+                int delta;
+                g_car.pace.valid_motion=1;
+                g_car.pace.sample_tick=g_control_ticks;
+                run(i<4 ? (side ? 8 : 2) : 4,6,1);
+                delta=wheel[1]-wheel[0];
+                assert(abs(delta-previous)<=(int)(2*STEER_TRIM_STEP+1));
+                assert(sign*delta>=0 && abs(wheel[0]+wheel[1]-2*(int)PACE_MEAN_COMMAND)<=5);
+                if (abs(delta)>peak[side]) peak[side]=abs(delta);
+                previous=delta;
+            }
+            assert(previous==0 && peak[side]>=12 && peak[side]<=40);
+        }
+        assert(abs(peak[0]-peak[1])<=2);
+        return 0;
+    }
     if (!strcmp(argv[1],"s4-open-side")) {
         avoid_t a; sensor_t line={0}; int16_t l,r;
         avoid_init(&a); a.state=AVOID_PARALLEL; a.encoder_tick=20; a.encoder_frame=total_frame;
@@ -814,6 +837,28 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             assert(avoid_step(&a,t,-1,1,&s,&l,&r));  /* 校验模拟结果，不满足条件时报告失败。 */
         }
         assert(a.failed_stage==AVOID_INWARD && !strcmp(a.failure,"NO MOVE R") && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
+    } else if (!strcmp(argv[1], "smooth-pivot")) {
+        /* 模拟左右两种原地转向。一次新回包把目标从 105 降到 93。
+         * 只插入一拍 99。角度已经达到时必须立即停轮，不能再插值。 */
+        int sign;
+        for (sign=-1; sign<=1; sign+=2) {
+            avoid_t a; sensor_t line={0}; int16_t l,r;
+            float target=sign>0 ? 1.0f : -(1.0f+AVOID_RETURN_EXTRA_RAD);
+            avoid_init(&a);
+            a.state=sign>0 ? AVOID_LEFT : AVOID_INWARD;
+            a.leg_angle=1.0f;
+            a.heading_rad=target-(sign>0 ? 0.345f : -0.321f);
+            a.encoder_tick=a.progressed=20;
+            a.encoder_frame=total_frame;
+            a.signed_feedback=3u;
+            a.last_r=sign*AVOID_PIVOT_SPEED;
+            a.last_l=-a.last_r;
+            assert(avoid_step(&a,21,-1,1,&line,&l,&r) && l==-r && sign*r==99);
+            assert(avoid_step(&a,22,-1,1,&line,&l,&r) && l==-r && sign*r==93);
+            a.heading_rad=target;
+            assert(avoid_step(&a,23,-1,1,&line,&l,&r) && !l && !r);
+            assert(a.state==(sign>0 ? AVOID_OFFSET : AVOID_BACK));
+        }
     } else if (!strcmp(argv[1], "smooth-offset")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;  /* 声明a，计算并保存s，声明左、右。 */
         avoid_init(&a); a.state=AVOID_LEFT; a.heading_rad=a.leg_angle; a.encoder_tick=30;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为左转避障，设置相对原道的航向角，取值为绕障斜行角度。 */

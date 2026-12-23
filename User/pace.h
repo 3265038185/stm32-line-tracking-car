@@ -29,6 +29,7 @@ typedef struct {
     uint8_t steady;               /* 上一拍有无足够稳定的直线证据。 */
     uint8_t launch_line;          /* 发车直道允许首次标定和等速起步取整补偿，不影响路线选择。 */
     uint8_t launch_gap;           /* 发车直道暂时漏线，已在前进时不继续抬高均速。 */
+    uint8_t steer_step;           /* 本拍半差速调整步长。0 表示直接使用原控制量。 */
     uint8_t approach_cm;          /* 本拍正前方障碍距离，0表示不启用接近限速。 */
     uint16_t stale_events;        /* 运动中编码器回包超时的次数，同一次断帧仅计一次。 */
     uint8_t edge_ticks, edge_mask;  /* 仅对持续压住同一外沿的情形允许转入原来的急转。 */
