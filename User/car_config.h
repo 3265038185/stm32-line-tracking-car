@@ -300,7 +300,7 @@
 #define AVOID_BACK_TRIM_MM 145u  /* 定义编译期常量或宏 AVOID_BACK_TRIM_MM。 */
 #define AVOID_BACK_LIMIT_MM 540u /* 回线斜行的上限，达到后进入复核，不是要求直走的距离。 */
 #define AVOID_RETURN_EXTRA_SPEED 95  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_SPEED。 */
-#define AVOID_HANDOFF_MS 150u /* 已确认回线后的纠偏过渡 */
+#define AVOID_HANDOFF_MS 150u /* 回线后防止重复触发同一障碍，普通循迹立即生效 */
 #define AVOID_BACK_SPEED_INCREMENT 20 /* S7 向原线斜行及末段接近时的速度增量 */
 #define AVOID_GAP_LANE_MM      22u  /* 跨过断线时原道约束更窄，避免贴着旁边的平行线走。 */
 #define AVOID_LANE_MM          35u  /* 回线时底盘中心和前排相对原直线的容许横向误差 */
@@ -312,7 +312,7 @@
 #define AVOID_SIDE_PRESENT_CM  40u   /* 侧区有效回波 <=40cm 视为障碍仍在附近 */
 #define AVOID_RETURN_MARGIN_MM 135u   /* 估计障碍远边加车身半对角线，用于首次侧扫漏波时的车尾余量。 */
 #define AVOID_BYPASS_HARD_EXTRA_MM (150u + SENSOR_ROW_GAP_MM) /* 侧扫可延长行程，S5 总计最多 375 mm。 */
-#define AVOID_SWEEP_MARGIN_MM   25u   /* 侧扫估算出障碍边界后，为车尾与测距误差多留的距离。 */
+#define AVOID_SWEEP_MARGIN_MM   12u   /* 侧扫估算出障碍边界后，为车尾与测距误差多留的距离。 */
 /* 避障扫掠的角度范围、步长和每步停稳/测距时间。 */
 #define SERVO_SWEEP_HIGH_DEG   SERVO_FRONT_DEG  /* 定义编译期常量或宏 SERVO_SWEEP_HIGH_DEG。 */
 #define SERVO_SWEEP_LOW_DEG    SERVO_AVOID_LOOK_DEG   /* 从正前向右扫80° */

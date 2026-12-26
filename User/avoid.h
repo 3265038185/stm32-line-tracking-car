@@ -7,6 +7,8 @@
 /* 从原路线左侧绕行。起绕角由测距和几何尺寸计算，回切时还会用前排确认原线。 */
 /* 每个名称是一个整数状态，SONAR 输出的 STATE 就是它的编号。
  * 正常 0，等待第二次测距 1，左转 2，向左绕开 3，转回平行 4，越过障碍 5，转向原线 6，横向返回 7，回正 8，寻原线 9，故障 10，断线接近 11。 */
+#define AVOID_GAP_GUARD 2u /* 仅短缝重获线时沿用过渡纠偏。正常绕障回线只防重复触发。 */
+
 typedef enum {  /* 为一组相关字段或取值定义类型。 */
     AVOID_NORMAL, AVOID_CONFIRM, AVOID_LEFT, AVOID_OFFSET, AVOID_PARALLEL,
     AVOID_BYPASS, AVOID_INWARD, AVOID_BACK, AVOID_ALIGN, AVOID_SEEK, AVOID_FAILED,
@@ -74,7 +76,7 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     uint8_t sweep_line_phase;  /* 0未开始，1右侧先见线，3中央与右二，2已扫过中央待左侧复核。 */
     uint8_t stripe_state; /* 0未见，1正经过，2单条窄线，3宽区或多条 */
     /* 绕障右侧距离：主程序在平行为障段写入，-1=本拍无新结果。 */
-    uint8_t await_side_scan; /* 0未到半车长，1等待右扫，2仍有近障 */
+    uint8_t clear_scans; /* S5 连续完整右扫净空次数，最多两次。 */
     int16_t side_cm;             /* 本次侧向测距值，-1 表示当前没有新的测量。 */
     uint8_t side_deg;            /* 测量对应的舵机角度。必须与 side_cm 配对使用。 */
     /* 侧向扫程结果：-1尚无结果，0无法确认，正值为距离（厘米）。 */

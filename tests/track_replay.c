@@ -698,11 +698,28 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
             AVOID_HALF_BODY_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
         ++total_frame;
-        assert(avoid_step(&a,10,-1,1,&s,&l,&r) && !l && !r && a.await_side_scan);
+        assert(avoid_step(&a,10,-1,1,&s,&l,&r) && !l && !r && !a.clear_scans);
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=-1;
         assert(avoid_step(&a,11,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_BYPASS);
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=0;
-        assert(avoid_step(&a,12,-1,1,&s,&l,&r) && a.state==AVOID_INWARD);
+        assert(avoid_step(&a,12,-1,1,&s,&l,&r) && a.clear_scans==1);
+        a.sweep_cycle_done=1; a.sweep_cycle_min_cm=-1;
+        assert(avoid_step(&a,13,-1,1,&s,&l,&r) && !a.clear_scans);
+        a.sweep_cycle_done=1; a.sweep_cycle_min_cm=0;
+        assert(avoid_step(&a,14,-1,1,&s,&l,&r) && a.clear_scans==1);
+        a.sweep_cycle_done=1;
+        assert(avoid_step(&a,15,-1,1,&s,&l,&r) && a.state==AVOID_INWARD);
+        /* 行驶时已完成两次净空扫描，到达通过位置不再多等一轮。 */
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=0;
+        avoid_init(&a); a.state=AVOID_BYPASS;
+        a.sweep_cycle_done=1; a.sweep_cycle_min_cm=0;
+        assert(avoid_step(&a,16,-1,1,&s,&l,&r) && a.clear_scans==1);
+        a.sweep_cycle_done=1;
+        assert(avoid_step(&a,17,-1,1,&s,&l,&r) && a.clear_scans==2 && a.state==AVOID_BYPASS);
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
+            AVOID_HALF_BODY_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
+        ++total_frame;
+        assert(avoid_step(&a,18,-1,1,&s,&l,&r) && a.state==AVOID_INWARD);
     } else if (!strcmp(argv[1], "side-echo-projection")) {
         /* 角度与本次测距成对使用。直道附近的近回波延长车尾净空下限，
          * 另一侧的回波和丢失的包都不能任意改变这个下限。 */
@@ -713,14 +730,14 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(avoid_step(&a,1,-1,1,&s,&l,&r) && l>0 && r>0);
         first=a.clear_at_mm;
         /* 14 cm 向右 80°。前向 24.31 mm，边缘向左 102.13 mm，多留 17.13 mm。
-         * 加上探头前伸 5、半车长 105 和侧扫余量 25，预期为 176.44 mm。 */
-        assert(first>176.3f && first<176.6f);
+         * 加上探头前伸 5、半车长 105 和侧扫余量 12，预期为 163.44 mm。 */
+        assert(first>163.3f && first<163.6f);
         a.side_cm=39;
         assert(avoid_step(&a,2,-1,1,&s,&l,&r) && a.clear_at_mm==first);
         a.side_cm=19; a.side_deg=SERVO_SWEEP_LOW_DEG+SERVO_SWEEP_STEP_DEG;
-        /* 19 cm 向右 50°。前向 122.13 mm，边缘向左 94.45 mm，合计 266.58 mm。 */
+        /* 19 cm 向右 50°。前向 122.13 mm，边缘向左 94.45 mm，合计 253.58 mm。 */
         assert(avoid_step(&a,3,-1,1,&s,&l,&r) && a.clear_at_mm>first);
-        assert(a.clear_at_mm>266.4f && a.clear_at_mm<266.8f);
+        assert(a.clear_at_mm>253.4f && a.clear_at_mm<253.8f);
         first=a.clear_at_mm;
         a.side_cm=-1;
         assert(avoid_step(&a,4,-1,1,&s,&l,&r) && a.clear_at_mm==first);
@@ -740,7 +757,10 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=20;  /* 将a.sweep_cycle_done置为1，设置a.sweep_cycle_min_cm，取值为20。 */
         assert(avoid_step(&a,206,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && l>0 && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=90;  /* 将a.sweep_cycle_done置为1，设置a.sweep_cycle_min_cm，取值为90。 */
-        assert(avoid_step(&a,207,-1,1,&s,&l,&r) && a.state==AVOID_INWARD && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(avoid_step(&a,207,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && a.clear_scans==1);
+        assert(avoid_step(&a,208,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && a.clear_scans==1);
+        a.sweep_cycle_done=1;
+        assert(avoid_step(&a,209,-1,1,&s,&l,&r) && a.state==AVOID_INWARD && !l && !r);
     } else if (!strcmp(argv[1], "bypass-echo")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l=0,r=0;  /* 声明a，计算并保存s，计算并保存左。 */
         avoid_init(&a); a.state=AVOID_BYPASS; a.encoder_tick=100;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为旁通，设置最近有效编码器帧时刻，取值为100。 */
@@ -1021,7 +1041,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         }
         assert(r<0);
     } else if (!strcmp(argv[1], "s7-cancel-bias")) {
-        /* 中排无信号。中央单独见线时先延续回正，右二一旦出现就恢复正常右转。 */
+        /* 中排无信号。中央单独见线时撤销回正偏置，右二一旦出现就恢复正常右转。 */
         avoid_t *a=&g_car.avoid;
         a->state=AVOID_BACK; a->stripe_state=a->verifying=1;
         a->signed_feedback=3; a->forward_l=a->forward_r=a->sign_l=a->sign_r=1;
@@ -1032,7 +1052,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         g_car.pace.valid_motion=1; g_car.pace.gain_milli=320;
         g_car.pace.frame=total_frame; g_car.pace.sample_tick=g_control_ticks;
         run(4,0,5);
-        assert(a->state==AVOID_NORMAL && a->completed==1 && wheel[1]>wheel[0]);
+        assert(a->state==AVOID_NORMAL && a->completed==1 && wheel[1]==wheel[0] && wheel[0]>0);
         run(8,0,12);
         assert(a->state==AVOID_NORMAL && wheel[0]>wheel[1] && wheel[1]>0);
     } else if (!strcmp(argv[1], "s4-coast")) {
@@ -1146,16 +1166,16 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             }
         }
     } else if (!strcmp(argv[1], "s7-verified")) {
-        /* 探头与轮程估计要一致。偏角略大时，完整的沿线行程才允许提早交接。 */
+        /* 探头与轮程估计要一致。中央连续见线且投影吻合时，15 mm 即可交接。 */
         unsigned i;
         for (i=0; i<6; ++i) {
             avoid_t a; sensor_t s={0}; int16_t l,r;
             avoid_init(&a); a.state=AVOID_BACK; a.stripe_state=a.verifying=1;
             a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
-            a.heading_rad=i==4 ? -0.25f : -0.19f;
+            a.heading_rad=i==4 ? -0.26f : -0.19f;
             a.lateral_mm=i==2 ? 9.0f : 22.5f;
             a.encoder_tick=a.progressed=a.entered=a.line_seen_tick=100; a.encoder_frame=total_frame;
-            a.forward_counts=(i==1 ? 30u : 46u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+            a.forward_counts=(i==1 ? 10u : 16u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
             a.confirm_from_gap=i==5; mid_valid=mid_mask=0;
             sensor_select(&s,i==3 ? 8u : 4u);
             if (i==0) assert(!avoid_step(&a,101,-1,1,&s,&l,&r) && a.completed==1 && a.handoff_guard);

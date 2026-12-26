@@ -67,7 +67,7 @@ static void enter(avoid_t *a, avoid_state_t next, uint32_t now)  /* 接口用途
     a->seen_error=0;  /* 清零或复位已检测标志误差。 */
     a->verifying = 0;  /* 清零或复位a->verifying。 */
     a->side_cm = -1;  /* 计算并保存侧向厘米。 */
-    a->await_side_scan = 0;  /* 清零或复位a->await_side_scan。 */
+    a->clear_scans = 0;  /* 进入新阶段后重新统计净空次数。 */
     a->sweep_cycle_done = 0;  /* 清零或复位a->sweep_cycle_done。 */
     if (next != AVOID_BYPASS) a->sweep_cycle_min_cm = -1;  /* 下一避障阶段不等于旁通时，计算并保存a->sweep_cycle_min_cm。 */
     a->encoder_frame = at8236_encoder_frame();  /* 读取有效反馈帧序号，写入累计编码器帧序号。 */
@@ -396,6 +396,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     if (a->state == AVOID_PARALLEL || a->state == AVOID_BYPASS) {
         if (servo_sweep_front_blocked()) return fail(a, "BLOCKED");
         if (servo_sweep_checking()) {
+            a->clear_scans = 0;
             a->sweep_cycle_done = 0;
             a->sweep_cycle_min_cm = -1;
             return 1;
@@ -556,7 +557,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             if (++a->centered >= 4u) {
                 a->ahead = 0;
                 enter(a, AVOID_NORMAL, now);
-                a->handoff_tick = now; a->handoff_guard = 1u;
+                a->handoff_tick = now; a->handoff_guard = AVOID_GAP_GUARD;
                 return 0;
             }
         } else a->centered = 0;
@@ -602,7 +603,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             mm < AVOID_SIDE_MM / fmaxf(0.25f, sinf(a->leg_angle)) + 80u) {  /* 所列条件同时成立时。 */
             /* 车头朝左时右扫可能越过障碍物，零回波代表未测得距离。
              * 限速走完编码器给出的斜边。正前近障仍由上方锁存停车，
-             * S5 仍须达到最小行程并拿到新一轮扫描才可以右转。 */
+             * S5 只在连续两次完整右扫净空时才可以右转。 */
             speed = a->sweep_cycle_min_cm == 0 ? AVOID_CONFIRM_SPEED : AVOID_SPEED;
             turn=(int16_t)(80.0f*(a->leg_angle + 0.08f*a->lateral_mm/AVOID_SIDE_MM - a->heading_rad));  /* 计算并保存避障半差速。 */
         } else {  /* 前面分支未命中。 */
@@ -624,37 +625,35 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         speed = AVOID_SPEED;  /* 设置前进速度目标，取值为AVOID_SPEED。 */
         break;  /* 退出本层循环或选择结构。 */
     /* 此时车头又与原线平行。
-     * 需要越过的距离包括测得的前方空隙、探头相对底盘的位置、预估的障碍长度和车尾余量。 */
+     * 预计收速点参考测得的前方空隙、探头相对底盘的位置、预估的障碍长度和车尾余量。 */
     case AVOID_BYPASS:  /* 处理旁通。 */
     {
         uint32_t base_goal=AVOID_HALF_BODY_MM;  /* 设置base_goal，取值为AVOID_HALF_BODY_MM。 */
         update_clearance(a, mm);
         /* 车身至少前进半个车长，并越过历史所有已确认的障碍边缘。 */
+        /* 侧扫未见过障碍边缘时，不能把接近前的两次空扫当成越障完成。 */
         if (a->clear_at_mm > (float)(AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM))
             return fail(a, "SIDE LIMIT");
         if (a->clear_at_mm > (float)base_goal) base_goal = (uint32_t)ceilf(a->clear_at_mm);
-        if (mm < base_goal) {  /* 本段轮程毫米数小于base_goal时。 */
-            a->sweep_cycle_done = 0;  /* 清零或复位a->sweep_cycle_done。 */
-        } else if (!a->await_side_scan) {  /* 前面分支未命中，a->await_side_scan为零时。 */
-            a->await_side_scan = 1;  /* 将a->await_side_scan置为1。 */
-            a->sweep_cycle_done = 0;  /* 清零或复位a->sweep_cycle_done。 */
-            return 1;  /* 返回1。 */
-        } else if (a->sweep_cycle_done) {  /* 前面分支未命中，a->sweep_cycle_done非零时。 */
-            a->sweep_cycle_done = 0;  /* 清零或复位a->sweep_cycle_done。 */
-            if (a->sweep_cycle_min_cm < 0) {
-                a->await_side_scan = 1u;  /* 没有拿到完整的侧扫，先等下一次扫描。 */
-                return 1;
-            }
-            if (a->sweep_cycle_min_cm > 0 &&
-                a->sweep_cycle_min_cm <= (int16_t)AVOID_SIDE_PRESENT_CM) {
-                a->await_side_scan = 2;  /* 设置a->await_side_scan，取值为2。 */
-            } else if (!a->bypass_braked && !(echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {  /* 前面分支未命中，所列条件同时成立时。 */
-                enter(a, AVOID_INWARD, now);  /* 转入AVOID_INWARD，同时重置该段计时和里程基准。 */
-                return 1;  /* 返回1。 */
-            }
+        /* 一拍是一次完成的向右扫描。回扫、旧结果和控制周期不能重复计数。
+         * 边走边记录。无有效测量或任一近障都打断连续净空。 */
+        if (a->side_cm > 0 && a->side_cm <= (int16_t)AVOID_SIDE_PRESENT_CM)
+            a->clear_scans = 0;
+        if (a->sweep_cycle_done) {
+            a->sweep_cycle_done = 0;
+            if (a->sweep_cycle_min_cm == 0 ||
+                a->sweep_cycle_min_cm > (int16_t)AVOID_SIDE_PRESENT_CM) {
+                if (a->clear_scans < 2u) ++a->clear_scans;
+            } else a->clear_scans = 0;
         }
-        goal = AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM;  /* 计算并保存目标行程。 */
-        if ((mm >= base_goal && a->await_side_scan == 1) || mm >= goal) return 1;  /* 所列条件同时成立时，返回1。 */
+        if (mm >= base_goal && a->clear_scans >= 2u &&
+            !a->bypass_braked && !(echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {
+            enter(a, AVOID_INWARD, now);
+            return 1;
+        }
+        goal = AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM;
+        if (mm >= goal || (mm >= base_goal && (a->clear_scans || a->sweep_cycle_min_cm <= 0 ||
+            a->sweep_cycle_min_cm > (int16_t)AVOID_SIDE_PRESENT_CM))) return 1;
         /* 未能确认双侧编码器的方向时，仍用原车的低速通过未知侧距区。 */
         speed = a->sweep_cycle_min_cm == 0 ?
             (a->signed_feedback == 3u ? AVOID_CONFIRM_SPEED : AVOID_RETURN_EXTRA_SPEED) : AVOID_SPEED;
@@ -760,12 +759,15 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                         needed = AVOID_VERIFY_MM / 3u;
                         handoff_angle = AVOID_REJOIN_EARLY_RAD;
                     }
-                    /* 已沿线走满 45 mm，并且从轮程反推的前排位置与中央探头一致。
-                     * 允许约 0.20 rad 的余角。前后排距 120 mm 对应横向约 24 mm，
-                     * 所以车心还须在排距的五分之一内，不能只看中央一瞬间的读数。 */
-                    if (travel >= AVOID_VERIFY_MM && fabsf(a->lateral_mm) <= SENSOR_ROW_GAP_MM / 5u &&
+                    /* 若轮程反推的前排位置也和中央探头一致，15 mm 即可交接。
+                     * 允许约 0.25 rad 的余角。前后排距 120 mm 对应横向约 30 mm，
+                     * 所以车心还须在两个探头间距内，不能只看中央一瞬间的读数。 */
+                    if (travel >= AVOID_VERIFY_MM / 3u && fabsf(a->lateral_mm) <= FRONT_PITCH_MM * 2u &&
                         fabsf(a->lateral_mm + SENSOR_ROW_GAP_MM * sinf(a->heading_rad)) <= FRONT_PITCH_MM * 0.5f)
-                        handoff_angle = 0.20f;
+                    {
+                        needed = AVOID_VERIFY_MM / 3u;
+                        handoff_angle = 0.25f;
+                    }
                 }
                 if (travel >= needed &&
                     (a->signed_feedback != 3u || fabsf(a->heading_rad) <= handoff_angle) &&
