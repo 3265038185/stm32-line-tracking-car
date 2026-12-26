@@ -1074,6 +1074,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         /* 正前方新近障回波可直接进入双回波确认，不依赖前中排线型。
          * 远距离无线段接近仍使用上面的路线判据。 */
         if (echo > 0 && echo <= (int16_t)OBSTACLE_STOP_CM) eligible = 1;  /* 所列条件同时成立时，将eligible置为1。 */
+        g_car.avoid.drive_gain = g_car.pace.gain_milli; /* 回转时保留巡航标定值。 */
         if (avoid_step(&g_car.avoid, g_control_ticks, echo, eligible, &raw_line,
                        &output_left, &output_right)) {  /* 按位检查指定信号，依据结果决定是否执行。 */
             g_car.sensor = raw_line;  /* 设置探头，取值为原始值黑线。 */

@@ -1,5 +1,5 @@
 /* 四个普通橡胶轮：向左平移一条车宽需要先转向，再向前走。
- * 每个拐角都停稳并重取编码器起点，减少惯性对下一段的影响。 */
+ * 分段重取编码器起点。确认双轮方向后，回正与右转带前进量，缩短平行直行。 */
 /* 初学者导读
  * 进入一个阶段时，enter 建立新的计时和编码器参考点。跟踪故障应从 failed_stage 开始，再看本阶段的回波、左右轮增量与前排位图。左转角按两轮行程差估算；舵机角度只说明探头指向。
  */
@@ -9,6 +9,12 @@
 #include "ultrasonic.h"  /* 引入ultrasonic.h中的接口与类型。 */
 #include <string.h>  /* 引入string.h中的接口与类型。 */
 #include <math.h>  /* 引入math.h中的接口与类型。 */
+
+/* 左绕可采用较小角度，但右转仍保留原有的最小角度，再由调用点叠加 4°。 */
+static float inward_leg(const avoid_t *a)
+{
+    return fmaxf(a->leg_angle, AVOID_LEG_MIN_RAD);
+}
 
 /* a 指向这辆车的避障记录。
  * 清零后枚举值 0 对应 AVOID_NORMAL，即正常循迹、等待障碍。 */
@@ -320,10 +326,10 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             /* 让平行直行段的中点对准障碍中心。起绕越远，斜边就越向前，
              * 避免走完半车长后仍在障碍后方就开始回切。回切时还会叠加少量右转补偿。 */
             float advance=echo*10.0f+AVOID_SONAR_AHEAD_MM+AVOID_OBJECT_MM*0.5f  /* 计算并保存advance。 */
-                          -AVOID_HALF_BODY_MM*0.5f;  /* 以车身半长的一半作为负向参考。 */
+                          -AVOID_HALF_BODY_MM*0.25f;  /* 按半车长的四分之一留出接近距离，近障时增大左绕角。 */
             /* 角度相对起绕前的原道方向。左转和右转共用这个值，
              * 避免远距离测距让斜边过于平缓；实际转够仍由编码器判断。 */
-            a->leg_angle=fmaxf(AVOID_LEG_MIN_RAD,
+            a->leg_angle=fmaxf(AVOID_OUT_MIN_RAD,
                                fminf(AVOID_LEG_MAX_RAD,atan2f(AVOID_SIDE_MM,advance)));  /* 计算并保存绕障斜行角度。 */
             /* 用第二个近障回波估计障碍远边。额外留出车身回切所需的前向距离。
              * S3、S4 从这个目标里扣除实际前进分量，S5 再检查侧扫是否真的放行。 */
@@ -615,7 +621,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         }
         break;  /* 退出本层循环或选择结构。 */
     case AVOID_INWARD:  /* 处理右转回线。 */
-        if (a->heading_rad <= -(a->leg_angle + AVOID_RETURN_EXTRA_RAD)) { enter(a,AVOID_BACK,now); return 1; }  /* 求出判断式，非零才执行分支，切换避障阶段，同时重置该段计时和里程基准，返回1。 */
+        if (a->heading_rad <= -(inward_leg(a) + AVOID_RETURN_EXTRA_RAD)) { enter(a,AVOID_BACK,now); return 1; }  /* 求出判断式，非零才执行分支，切换避障阶段，同时重置该段计时和里程基准，返回1。 */
         goal=mm+30u;  /* 计算并保存目标行程。 */
         turn = -AVOID_PIVOT_SPEED;  /* 计算并保存避障半差速。 */
         break;  /* 退出本层循环或选择结构。 */
@@ -635,6 +641,14 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (a->clear_at_mm > (float)(AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM))
             return fail(a, "SIDE LIMIT");
         if (a->clear_at_mm > (float)base_goal) base_goal = (uint32_t)ceilf(a->clear_at_mm);
+        /* 回正时已走过的纵向距离在 update_pose 扣除。此处只预扣下一段右转的前进量。
+         * 低速按约 52 mm 计算，高速转向时外轮更容易限幅，逐步减到 8 mm。
+         * 未标定或方向不可靠时不预扣。base_goal 初值 105 mm，始终大于预扣量。 */
+        if (a->signed_feedback == 3u && a->drive_gain) {
+            uint32_t saved = a->drive_gain < 480u ? 52u :
+                a->drive_gain >= 800u ? 8u : 52u - (a->drive_gain - 480u) * 44u / 320u;
+            base_goal -= saved;
+        }
         /* 一拍是一次完成的向右扫描。回扫、旧结果和控制周期不能重复计数。
          * 边走边记录。无有效测量或任一近障都打断连续净空。 */
         if (a->side_cm > 0 && a->side_cm <= (int16_t)AVOID_SIDE_PRESENT_CM)
@@ -917,7 +931,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         }
         /* 横向距离换算为沿斜边的轮程，浅角回切需要更长距离。 */
         if (mm >= fminf(AVOID_SIDE_MM + 230u,
-                        AVOID_SIDE_MM / fmaxf(0.25f, sinf(a->leg_angle + AVOID_RETURN_EXTRA_RAD)) + 100u)) {  /* 求出判断式，非零才执行分支。 */
+                        AVOID_SIDE_MM / fmaxf(0.25f, sinf(inward_leg(a) + AVOID_RETURN_EXTRA_RAD)) + 100u)) {  /* 求出判断式，非零才执行分支。 */
             a->limit_check=1; a->limit_tick=now;  /* 将上限复核标志置为1，设置上限时刻，取值为当前控制拍。 */
             if (mm < AVOID_BACK_LIMIT_MM && !(s->raw & 7u) && now-a->entered <= 14000u/CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */
                 speed=AVOID_RETURN_EXTRA_SPEED + AVOID_BACK_SPEED_INCREMENT;  /* 计算并保存前进速度目标。 */
@@ -1077,7 +1091,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     if (!speed && a->signed_feedback == 3u &&
         (a->state == AVOID_PARALLEL || a->state == AVOID_INWARD)) {
         float remain = a->heading_rad;  /* S4 的目标是与原道平行。 */
-        if (a->state == AVOID_INWARD) remain += a->leg_angle + AVOID_RETURN_EXTRA_RAD;
+        if (a->state == AVOID_INWARD) remain += inward_leg(a) + AVOID_RETURN_EXTRA_RAD;
         if (remain > 0.0f && remain < 0.40f)
             turn = (int16_t)(-45.0f - 150.0f * remain);  /* 仍向右转，只减小最后一段的角速度。 */
     }
@@ -1105,7 +1119,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     if (a->state == AVOID_BACK && speed && !a->stripe_state && !a->confirm_from_gap &&
         !a->limit_check && !a->return_near && !(s->raw & 7u) &&
         mm >= AVOID_BACK_TRIM_MM && a->heading_rad < -0.5f) {  /* 所列条件同时成立时。 */
-        float remaining = a->heading_rad + a->leg_angle + AVOID_RETURN_EXTRA_RAD + AVOID_BACK_TRIM_RAD;  /* 计算并保存remaining。 */
+        float remaining = a->heading_rad + inward_leg(a) + AVOID_RETURN_EXTRA_RAD + AVOID_BACK_TRIM_RAD;  /* 计算并保存remaining。 */
         if (remaining > 0.0f) {  /* remaining超过0.0f时。 */
             turn = -(int16_t)(remaining * 220.0f + 3.0f);  /* 计算并保存避障半差速。 */
             if (turn < -55) turn = -55;  /* 求出判断式，非零才执行分支，计算并保存避障半差速。 */
@@ -1120,6 +1134,11 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     }
     /* 同一段连续运动内限制单轮的变化量。障碍、超时等停轮分支
      * 已在上方直接返回。普通轮令先算堵转助力，再按当前阶段限幅。 */
+    /* 已向左绕开并且验证双轮方向后，边转边走，右内轮仍反转。
+     * 差速底盘的转弯半径约为半轮距乘以平均轮速与半差速之比。 */
+    if ((a->state == AVOID_INWARD || (a->state == AVOID_PARALLEL && a->side_clear)) &&
+        a->signed_feedback == 3u && turn < 0)
+        speed = a->state == AVOID_PARALLEL ? -turn * 4 / 5 : -turn * 3 / 5;
     *left = speed - turn;  /* 计算并保存左侧轮速目标。 */
     *right = speed + turn;  /* 计算并保存右侧轮速目标。 */
     /* 只有新鲜回包显示某侧持续不动才为该侧助力。先算助力、再平滑，

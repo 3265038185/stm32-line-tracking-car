@@ -675,8 +675,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             avoid_init(&a);  /* 清空绕障状态并标记距离未知。 */
             a.state=AVOID_CONFIRM;  /* 设置运行阶段，取值为测距复核。 */
             assert(avoid_step(&a,1,(int16_t)cm,1,&s,&l,&r) && a.state==AVOID_LEFT);  /* 校验模拟结果，不满足条件时报告失败。 */
-            assert(a.leg_angle>=AVOID_LEG_MIN_RAD && a.leg_angle<=AVOID_LEG_MAX_RAD);  /* 校验模拟结果，不满足条件时报告失败。 */
-            if(cm==(int)OBSTACLE_STOP_CM) assert(a.leg_angle==AVOID_LEG_MIN_RAD);  /* 求出判断式，非零才执行分支，校验模拟结果，不满足条件时报告失败。 */
+            assert(a.leg_angle>=AVOID_OUT_MIN_RAD && a.leg_angle<=AVOID_LEG_MAX_RAD);  /* 校验模拟结果，不满足条件时报告失败。 */
+            if(cm==(int)OBSTACLE_STOP_CM) assert(a.leg_angle==AVOID_OUT_MIN_RAD);  /* 求出判断式，非零才执行分支，校验模拟结果，不满足条件时报告失败。 */
             if(cm==2) assert(a.leg_angle==AVOID_LEG_MAX_RAD);  /* 距离厘米数等于2时，校验模拟结果，不满足条件时报告失败。 */
         }
     } else if (!strcmp(argv[1], "side-gap-roll")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
@@ -730,14 +730,14 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(avoid_step(&a,1,-1,1,&s,&l,&r) && l>0 && r>0);
         first=a.clear_at_mm;
         /* 14 cm 向右 80°。前向 24.31 mm，边缘向左 102.13 mm，多留 17.13 mm。
-         * 加上探头前伸 5、半车长 105 和侧扫余量 12，预期为 163.44 mm。 */
-        assert(first>163.3f && first<163.6f);
+         * 加上探头前伸 5、半车长 105 和侧扫余量 24，预期为 175.44 mm。 */
+        assert(first>175.3f && first<175.6f);
         a.side_cm=39;
         assert(avoid_step(&a,2,-1,1,&s,&l,&r) && a.clear_at_mm==first);
         a.side_cm=19; a.side_deg=SERVO_SWEEP_LOW_DEG+SERVO_SWEEP_STEP_DEG;
-        /* 19 cm 向右 50°。前向 122.13 mm，边缘向左 94.45 mm，合计 253.58 mm。 */
+        /* 19 cm 向右 50°。前向 122.13 mm，边缘向左 94.45 mm，合计 265.58 mm。 */
         assert(avoid_step(&a,3,-1,1,&s,&l,&r) && a.clear_at_mm>first);
-        assert(a.clear_at_mm>253.4f && a.clear_at_mm<253.8f);
+        assert(a.clear_at_mm>265.4f && a.clear_at_mm<265.8f);
         first=a.clear_at_mm;
         a.side_cm=-1;
         assert(avoid_step(&a,4,-1,1,&s,&l,&r) && a.clear_at_mm==first);
@@ -896,7 +896,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         int sign;
         for (sign=-1; sign<=1; sign+=2) {
             avoid_t a; sensor_t line={0}; int16_t l,r;
-            float target=sign>0 ? 1.0f : -(1.0f+AVOID_RETURN_EXTRA_RAD);
+            float target=sign>0 ? 1.0f : -(AVOID_LEG_MIN_RAD+AVOID_RETURN_EXTRA_RAD);
             avoid_init(&a);
             a.state=sign>0 ? AVOID_LEFT : AVOID_INWARD;
             a.leg_angle=1.0f;
@@ -906,8 +906,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             a.signed_feedback=3u;
             a.last_r=sign*AVOID_PIVOT_SPEED;
             a.last_l=-a.last_r;
-            assert(avoid_step(&a,21,-1,1,&line,&l,&r) && l==-r && sign*r==99);
-            assert(avoid_step(&a,22,-1,1,&line,&l,&r) && l==-r && sign*r==93);
+            assert(avoid_step(&a,21,-1,1,&line,&l,&r) && sign*(r-l)==198 && l+r==(sign>0 ? 0 : 118));
+            assert(avoid_step(&a,22,-1,1,&line,&l,&r) && sign*(r-l)==186 && l+r==(sign>0 ? 0 : 110));
             a.heading_rad=target;
             assert(avoid_step(&a,23,-1,1,&line,&l,&r) && !l && !r);
             assert(a.state==(sign>0 ? AVOID_OFFSET : AVOID_BACK));

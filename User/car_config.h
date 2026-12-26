@@ -289,6 +289,7 @@
 #define AVOID_GAP_SPEED       95    /* 断线靠近时的基础轮令，按已标定车速换算。 */
 #define AVOID_GAP_CONFIRM_TICKS 5u  /* 连续丢线多少拍才允许断线接近 */
 #define AVOID_TRACK_MM        150u  /* 两侧轮胎中心距；原地转向还受轮胎滑动影响 */
+#define AVOID_OUT_MIN_RAD     0.94248f /* 54°，左绕时增加斜向前进量，缩短回正后的直行。 */
 #define AVOID_LEG_MIN_RAD     1.04720f /* 60度：回切时确保有足够朝向原道的分量 */
 #define AVOID_RETURN_EXTRA_RAD 0.069813f /* 仅回切增加4度 */
 #define AVOID_LEG_MAX_RAD     1.36136f /* 78度：近距离起绕时的最大斜行角 */
@@ -312,7 +313,7 @@
 #define AVOID_SIDE_PRESENT_CM  40u   /* 侧区有效回波 <=40cm 视为障碍仍在附近 */
 #define AVOID_RETURN_MARGIN_MM 135u   /* 估计障碍远边加车身半对角线，用于首次侧扫漏波时的车尾余量。 */
 #define AVOID_BYPASS_HARD_EXTRA_MM (150u + SENSOR_ROW_GAP_MM) /* 侧扫可延长行程，S5 总计最多 375 mm。 */
-#define AVOID_SWEEP_MARGIN_MM   12u   /* 侧扫估算出障碍边界后，为车尾与测距误差多留的距离。 */
+#define AVOID_SWEEP_MARGIN_MM   24u   /* 侧扫估算出障碍边界后，为车尾与测距误差多留的距离。 */
 /* 避障扫掠的角度范围、步长和每步停稳/测距时间。 */
 #define SERVO_SWEEP_HIGH_DEG   SERVO_FRONT_DEG  /* 定义编译期常量或宏 SERVO_SWEEP_HIGH_DEG。 */
 #define SERVO_SWEEP_LOW_DEG    SERVO_AVOID_LOOK_DEG   /* 从正前向右扫80° */
