@@ -124,7 +124,7 @@ static void avoidance(void)
     p.valid_motion=1;
     for (t=0;t<100;++t) pace_drive(&p,t,PACE_STRAIGHT,285,285);
     /* 即使慢车低于毫米限速，接近复核区时仍要平稳接近确认轮令。 */
-    for (t=PACE_APPROACH_CM; t>=OBSTACLE_STOP_CM; --t) {
+    for (t=PACE_APPROACH_CM+10u; t>=OBSTACLE_STOP_CM; --t) {
         before=p.left;
         p.approach_cm=(uint8_t)t;
         pace_drive(&p,150-t,PACE_FOLLOW,285,285);
@@ -205,12 +205,21 @@ static void geometry(void)
             assert(l+r==570 && (side ? l>r : r>l)); /* 轻微偏航只调差速。 */
         }
     }
-    l=97; r=163;
+    l=r=RING_CRUISE_SPEED;
+    for (t=0;t<8;t++) pace_bend(&p,4,1,l,r,&l,&r);
+    assert(l+r==2*RING_CRUISE_SPEED && r>l);
+    /* 轮距乘以两轮平均速度除以完整差速，得到车身转弯半径。 */
+    assert(abs(RING_CRUISE_SPEED*(int)AVOID_TRACK_MM/(r-l)-298)<6);
+    old=r;
     pace_bend(&p,2,1,l,r,&l,&r);
-    assert(l+r==260 && r>163 && r<=177);
+    assert(l+r==2*RING_CRUISE_SPEED && r>old && r<=old+14);
     old=r;
     pace_bend(&p,1,1,l,r,&l,&r);
     assert(r-old==24);   /* 最外侧见线仍能快速纠偏。 */
+    for (t=0;t<8;t++) pace_bend(&p,8,1,l,r,&l,&r);
+    assert(l+r==2*RING_CRUISE_SPEED && r>l && r-l<60); /* 右二短时串线，保留一部分弧度。 */
+    pace_bend(&p,4,1,-142,222,&l,&r);
+    assert(l+r<=80+2*(int)PACE_STEP_COMMAND); /* 内轮仍在反转时，均速不跳到满速。 */
     p.gain_milli=320;
     for (t=0;t<100;++t) pace_drive(&p,t,PACE_FOLLOW,97,163);
     assert(p.left==97 && p.right==163); /* 环岛不再按速度系数放大轮令。 */
@@ -220,6 +229,27 @@ static void geometry(void)
         pace_drive(&p,t++,PACE_FOLLOW,228+old,228-old);
         assert(abs(p.left+p.right-before)<=2 && p.right>0 && p.left<=DRIVER_COMMAND_LIMIT);
     }
+}
+
+/* 开始时 G 错估得很高。检查缓慢回到正常速度，及单轮堵转时不得照搬。 */
+static void relearn(unsigned stuck)
+{
+    pace_t p = {0};
+    unsigned i, count = 0;
+    p.gain_milli = 1250;
+    p.left = p.right = (int16_t)(PACE_ROAD_MM_S*1000u/p.gain_milli);
+    for (i=0; i<650; ++i) {
+        int before = p.left;
+        if (i%10u == 0) {
+            count += (unsigned)(p.left * .032 * ENCODER_COUNTS_PER_WHEEL_REV /
+                                 WHEEL_CIRCUMFERENCE_MM_Q + .5);
+            pace_sample(&p,i,i/10+1,count,stuck ? 0 : count);
+        }
+        pace_drive(&p,i,PACE_STRAIGHT,TRACK_REFERENCE_SPEED,TRACK_REFERENCE_SPEED);
+        assert(p.left == p.right && p.left<=before+(int)PACE_STEP_COMMAND);
+        if (i<70 || stuck) assert(p.gain_milli==1250);
+    }
+    if (!stuck) assert(p.gain_milli<420 && p.left>=(int)PACE_MEAN_COMMAND-2);
 }
 
 int main(void)
@@ -232,6 +262,8 @@ int main(void)
     geometry();
     steering();
     avoidance();
+    relearn(0);
+    relearn(1);
     p.steady=1;
     pace_sample(&p,10,1,100,0u-100u);
     assert(!p.forward_l && !p.forward_r);

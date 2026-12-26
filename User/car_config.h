@@ -149,6 +149,7 @@
 /* ============================= 控制周期（SysTick） ============================= */
 #define CONTROL_PERIOD_MS     10u  /* 定义编译期常量或宏 CONTROL_PERIOD_MS。 */
 #define MID_PREDICT_TICKS     (200u / CONTROL_PERIOD_MS) /* 中排短时估计窗口，待实车标定 */
+#define FRONT_PITCH_MM        15u  /* 前排相邻探头中心距的估值，短时扫线用它判别是否走够距离。 */
 #define SENSOR_ROW_GAP_MM     120u /* 用户实测约120mm：两排感光点中心沿车长方向的间距 */
 
 #define START_DELAY_MS         500u          /* 自动起步延时，缩短启动等待 */
@@ -182,12 +183,13 @@
 #define TURN_ASSIST_STEP       30           /* 只给受阻侧增加的闭环速度命令，单位为千分之一 */
 #define CENTER_APPROACH_STEER  43           /* 内侧探头已压线时的转向量，三倍后为129 */
 #define BASE_SPEED_ALIGN      130           /* 内侧探头压线或车头刚回中时的基础速度 */
+#define RING_CRUISE_SPEED      165   /* 均速提高时按相同比例增加左右差速，保持圆弧半径。 */
 #define LOST_SEARCH_SPEED      50           /* 丢线前进目标0.05 */
-/* 低速版把车身前进量和转向量分开。下列“轮令”是驱动板命令的千分刻度，
- * 不是毫米每秒。G是实测轮令转速度的换算系数乘1000，普通循迹只限速，不放大。 */
-#define PACE_LEARN_COMMAND     160u   /* 上电还未测出G，低速直行采集两前轮的脉冲。 */
-#define PACE_MEAN_COMMAND      228u   /* 各循迹路段共用的平均轮令上限，外轮可高于它。 */
-#define PACE_ROAD_MM_S         115u   /* 测出G后再限制车身估速，快底盘也不在短直道冲刺。 */
+/* 分开限制前进和差速。轮令 285 通过串口表达为 0.285。G 是速度换算系数乘
+ * 1000，估计车速 = 平均轮令 × G / 1000（mm/s）。用两个独立上限约束慢车和快车。 */
+#define PACE_LEARN_COMMAND     160u  /* 尚未得到可信速度反馈时保持原来的标定速度。 */
+#define PACE_MEAN_COMMAND      (TRACK_REFERENCE_SPEED * 1u) /* 普通巡航平均轮令上限，和参考工程共用 285。 */
+#define PACE_ROAD_MM_S         145u  /* 有标定值时的道路前进速度上限，单位 mm/s。 */
 #define PACE_FORK_MM_S         105u   /* 过下十字后为分叉识别留时间。 */
 #define PACE_ENTRY_MM_S         95u   /* 第一处分叉到真正入口的估速上限。 */
 #define PACE_APPROACH_CM        36u   /* 距障碍36厘米以内，同时约束轮令与估算速度。 */
@@ -225,17 +227,13 @@
 #define CORNER_RADIUS_MM 150 /* 普通直角圆弧半径，单位毫米。 */
 #define LOWER_RING_RADIUS_MM 320 /* 下圆中心线半径，用于入口左右轮差速。 */
 #define LOWER_EXIT_DELAY_TICKS (3000u / CONTROL_PERIOD_MS) /* 切点附近不重复判出圆 */
-/* 按几何模型接近整圈才允许提交出口。6.05 rad约347度；
- * 这是轮程估计，不是航向传感器的实测角度。 */
+/* 转过约 6.05 rad 时轮程也能为切点提供佐证。轮滑时仍须看到两次独立分叉。
+ * 6.05 是轮程推算的约 347°，不能当成陀螺仪的实测角度。 */
 #define LOWER_TANGENT_COUNTS(radius_mm) ((uint32_t)(radius_mm) * 605u * \
     ENCODER_COUNTS_PER_WHEEL_REV / (100u * WHEEL_CIRCUMFERENCE_MM_Q))  /* 定义编译期常量或宏 LOWER_TANGENT_COUNTS(radius_mm。 */
-/* 出圆窗口按"车身净转角"开放，而不是按假定半径折算的里程。
- * 左右前轮行程差除以轮距就是净转角：差值 = AVOID_TRACK_MM × 角度。
- * 840 mm / 150 mm = 5.6 rad（约0.89圈），早于常见环岛出口（0.7～1 圈），
- * 又已经越过入口切点区域，不会把来路的底边直线当成出口。
- * 用转角后，环岛偏大或偏小都在同一几何位置开窗；原来按 320 mm 半径折算的
- * 1225 mm 在半径较小的环岛上要到第二圈才满足，正是"绕两圈才出去"的来源。 */
-#define LOWER_EXIT_ARC_MM      (AVOID_TRACK_MM * 56u / 10u) /* 5.6 rad × 轮距 */
+/* 左右轮路程差 = 轮距 × 转角。按 150 mm 轮距，转过 4.7 rad 时相差 705 mm。
+ * 此时只开放第一处分叉检测。单轮缺反馈时，下环还可按轮程估算进度。 */
+#define LOWER_EXIT_ARC_MM      (AVOID_TRACK_MM * 47u / 10u) /* 转过约 3/4 圈才允许记录第一处分叉。 */
 /* 编码器计数里的同一门槛，避免在控制周期里做毫米换算和 32 位乘法溢出。 */
 #define LOWER_EXIT_ARC_COUNTS  ((int32_t)((uint32_t)LOWER_EXIT_ARC_MM * \
                                ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q))  /* 定义编译期常量或宏 LOWER_EXIT_ARC_COUNTS。 */
@@ -304,6 +302,7 @@
 #define AVOID_RETURN_EXTRA_SPEED 95  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_SPEED。 */
 #define AVOID_HANDOFF_MS 150u /* 已确认回线后的纠偏过渡 */
 #define AVOID_BACK_SPEED_INCREMENT 20 /* S7 向原线斜行及末段接近时的速度增量 */
+#define AVOID_GAP_LANE_MM      22u  /* 跨过断线时原道约束更窄，避免贴着旁边的平行线走。 */
 #define AVOID_LANE_MM          35u  /* 回线时底盘中心和前排相对原直线的容许横向误差 */
 #define AVOID_VERIFY_MM        45u  /* 回线行程基准，普通验证取约一半，严格满足提前交接条件时取三分之一。 */
 #define AVOID_OBJECT_MM        20u  /* 用户估测：沿行驶方向约20mm；横向宽约300mm */
@@ -311,8 +310,9 @@
 #define AVOID_HALF_BODY_MM    105u  /* 按原车尾余量估算的半车长，可按实测调整 */
 /* 平行行程足够后重新侧扫。仍有近障就继续让行，受最大旁通行程限制。 */
 #define AVOID_SIDE_PRESENT_CM  40u   /* 侧区有效回波 <=40cm 视为障碍仍在附近 */
-#define AVOID_RETURN_MARGIN_MM  72u    /* 越过障碍远端后，为斜向回切留出的前进分量。 */
-#define AVOID_BYPASS_HARD_EXTRA_MM 150u  /* 定义编译期常量或宏 AVOID_BYPASS_HARD_EXTRA_MM。 */
+#define AVOID_RETURN_MARGIN_MM 135u   /* 估计障碍远边加车身半对角线，用于首次侧扫漏波时的车尾余量。 */
+#define AVOID_BYPASS_HARD_EXTRA_MM (150u + SENSOR_ROW_GAP_MM) /* 侧扫可延长行程，S5 总计最多 375 mm。 */
+#define AVOID_SWEEP_MARGIN_MM   25u   /* 侧扫估算出障碍边界后，为车尾与测距误差多留的距离。 */
 /* 避障扫掠的角度范围、步长和每步停稳/测距时间。 */
 #define SERVO_SWEEP_HIGH_DEG   SERVO_FRONT_DEG  /* 定义编译期常量或宏 SERVO_SWEEP_HIGH_DEG。 */
 #define SERVO_SWEEP_LOW_DEG    SERVO_AVOID_LOOK_DEG   /* 从正前向右扫80° */

@@ -30,7 +30,9 @@ int main(void)  /* 接口用途：运行固件主循环。 */
 {
     assert(sweep(15,90,85)==85);  /* 正前近障不能算成侧向障碍。 */
     assert(sweep(90,0,0)==0);  /* 校验模拟结果，不满足条件时报告失败。 */
-    assert(sweep(90,90,-1)==0);   /* 一个侧角超时，另一个远距不足以放行。 */
+    assert(sweep(90,90,-1)==-1); /* 端点整个测量窗都没有新数据，不能视为已扫空。 */
+    assert(sweep(90,-1,90)==-1);
+    assert(sweep(90,90,0)==0);   /* 测量已完成且没有回波，仍保留原来的单次扫空策略。 */
     assert(sweep(90,20,-1)==20);  /* 校验模拟结果，不满足条件时报告失败。 */
     assert(sweep(90,5,6)==5 && !servo_sweep_front_blocked()); /* 侧面近障不是正前近障。 */
     assert(sweep(6,90,90)==90 && !servo_sweep_front_blocked()); /* 6 cm 不再触发。 */

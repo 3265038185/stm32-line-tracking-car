@@ -71,11 +71,12 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     uint32_t return_echo_tick;  /* 声明回线回波时刻。 */
     uint8_t return_near;  /* 声明回线近障。 */
     uint32_t sweep_line_tick;  /* S7先见右侧窄线的时刻，与舵机侧扫相互独立。 */
-    uint8_t sweep_line_phase;  /* 0未开始，1右侧先见线，2黑线已扫过前排中央。 */
+    uint8_t sweep_line_phase;  /* 0未开始，1右侧先见线，3中央与右二，2已扫过中央待左侧复核。 */
     uint8_t stripe_state; /* 0未见，1正经过，2单条窄线，3宽区或多条 */
     /* 绕障右侧距离：主程序在平行为障段写入，-1=本拍无新结果。 */
     uint8_t await_side_scan; /* 0未到半车长，1等待右扫，2仍有近障 */
-    int16_t side_cm;  /* 声明侧向厘米。 */
+    int16_t side_cm;             /* 本次侧向测距值，-1 表示当前没有新的测量。 */
+    uint8_t side_deg;            /* 测量对应的舵机角度。必须与 side_cm 配对使用。 */
     /* 侧向扫程结果：-1尚无结果，0无法确认，正值为距离（厘米）。 */
     uint8_t sweep_cycle_done;  /* 声明sweep_cycle_done。 */
     int16_t sweep_cycle_min_cm;  /* 声明sweep_cycle_min_cm。 */

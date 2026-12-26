@@ -520,10 +520,13 @@ static void sweep_advance(uint32_t now)  /* 接口用途：切换侧扫角度或
     if (next < (int16_t)SERVO_SWEEP_LOW_DEG) next = (int16_t)SERVO_SWEEP_LOW_DEG;  /* 求出判断式，非零才执行分支，计算并保存下一索引或候选值。 */
     if (next > (int16_t)SERVO_SWEEP_HIGH_DEG) next = (int16_t)SERVO_SWEEP_HIGH_DEG;  /* 求出判断式，非零才执行分支，计算并保存下一索引或候选值。 */
     if (next == (int16_t)s_sweep_angle) {  /* 求出判断式，非零才执行分支。 */
-        /* 一整趟扫完：发布该趟最近距离，反向继续扫。 */
-        /* 明确的近障优先；判净空要求本趟侧区采样均有正距离。 */
-        s_sweep_cycle_min_cm = (s_sweep_side_missing && s_sweep_min_cm > AVOID_SIDE_PRESENT_CM)  /* 计算并保存s_sweep_cycle_min_cm。 */
-                             ? 0 : (int16_t)s_sweep_min_cm;  /* 选择零值或本轮最小测距结果。 */
+        /* 正常完成测量但没有回波记 0；一整个测量窗都没有新数据记 -1。
+         * 未完成的扫描不能证明道路畅通，已经测到的近障仍然有效。 */
+        if (s_sweep_min_cm && s_sweep_min_cm <= AVOID_SIDE_PRESENT_CM)
+            s_sweep_cycle_min_cm = (int16_t)s_sweep_min_cm;
+        else if (s_sweep_side_missing & 2u)
+            s_sweep_cycle_min_cm = -1;
+        else s_sweep_cycle_min_cm = s_sweep_side_missing ? 0 : (int16_t)s_sweep_min_cm;
         s_sweep_cycle_deg = s_sweep_min_deg;  /* 设置s_sweep_cycle_deg，取值为扫掠最小角度。 */
         s_sweep_cycle_done = 1;  /* 将s_sweep_cycle_done置为1。 */
         s_sweep_side_missing = 0;  /* 清零或复位s_sweep_side_missing。 */
@@ -555,9 +558,8 @@ int16_t servo_sweep_step(uint32_t now, int16_t echo_cm)  /* 接口用途：处�
         }
         break;  /* 退出本层循环或选择结构。 */
     case SERVO_SWEEP_MEASURE:  /* 处理SERVO_SWEEP_MEASURE。 */
-        if (s_sweep_angle <= SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG &&
-            (echo_cm >= 0 || now - s_sweep_tick >= SERVO_SWEEP_MEASURE_MS / CONTROL_PERIOD_MS))  /* 所列条件同时成立时。 */
-            side = echo_cm > 0 ? echo_cm : 0;  /* 设置侧向，取值为按条件选择两个候选值之一。 */
+        if (s_sweep_angle <= SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG && echo_cm >= 0)
+            side = echo_cm;
         /* 侧区其他角度只能报告近障；一次右扫只在最低角确认净空。 */
         if (s_sweep_angle != SERVO_SWEEP_LOW_DEG &&
             (side == 0 || side > (int16_t)AVOID_SIDE_PRESENT_CM)) side = -1;  /* 所列条件同时成立时，计算并保存侧向。 */
@@ -580,11 +582,11 @@ int16_t servo_sweep_step(uint32_t now, int16_t echo_cm)  /* 接口用途：处�
                     }
                 }
             } else if (s_sweep_angle <= SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG)  /* 前面分支未命中，求出判断式，非零才执行分支。 */
-                s_sweep_side_missing = 1;  /* 将s_sweep_side_missing置为1。 */
+                s_sweep_side_missing |= 1u;
             sweep_advance(now);  /* 切换侧扫角度或结束本轮扫描。 */
         } else if (now - s_sweep_tick >= SERVO_SWEEP_MEASURE_MS / CONTROL_PERIOD_MS) {  /* 前面分支未命中，检查经过的节拍是否满足时间限制。 */
             if (s_sweep_angle <= SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG)  /* 求出判断式，非零才执行分支。 */
-                s_sweep_side_missing = 1;  /* 将s_sweep_side_missing置为1。 */
+                s_sweep_side_missing = 2u;  /* 整个采样窗无数据，等待一次真正的扫描。 */
             sweep_advance(now);  /* 切换侧扫角度或结束本轮扫描。 */
         }
         break;  /* 退出本层循环或选择结构。 */

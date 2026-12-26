@@ -585,6 +585,18 @@ static int16_t ramp_wheel(int16_t current, int16_t goal, int8_t direction,
     return approach_command(current, goal, rise, fall);  /* 返回按每拍升降幅度向目标靠近。 */
 }
 
+/* 通过第二处分叉后，直路在圆弧右边。优先选相邻的中央和右二，
+ * 其次取右二或最右。没有可靠轮程时用原来的中间三路策略。 */
+static uint8_t tangent_line(uint8_t bits, uint8_t follow)
+{
+    if (follow && (bits & 24u)) {
+        if ((bits & 12u) == 12u) return 12u;
+        if (bits & 8u) return 8u;
+        return 16u;
+    }
+    return bits & 14u;
+}
+
 /* 原始和滤波位图使用同一个分叉形状判据。左边有弧线、中央或右边有底边，
  * 两者之间有白点。若左三点粘在一起，须有最近80 ms的中央单线记录。 */
 static uint8_t left_fork_shape(uint8_t bits, uint8_t center_age)
@@ -595,14 +607,14 @@ static uint8_t left_fork_shape(uint8_t bits, uint8_t center_age)
             ((bits & 7u) == 7u && !(bits & 16u) && center_age < 8u));
 }
 
-/* 入环和出环共用同一分叉证据：当前仍见左支，最近五拍三次分叉，
- * 或连续两拍分叉。调用者各自决定在哪个路线阶段开始投票。 */
-static uint8_t ring_fork_seen(uint8_t *history, uint8_t split, uint8_t front)  /* 接口用途：结合前排线形历史辨别圆环分叉。 */
+/* 入环与出环分别累计最近五拍的证据。两拍连续或五拍中有三拍都算有效，
+ * 但本拍仍须有目标方向的线，防止将历史分叉推迟到空白处才执行。 */
+static uint8_t ring_fork_seen(uint8_t *history, uint8_t split, uint8_t visible)
 {
-    uint8_t remaining;  /* 声明remaining。 */
-    *history = ((*history << 1) | (split != 0)) & 31u;  /* 左移到对应位再参与计算，写入历史记录。 */
-    remaining = *history & (*history - 1u);  /* 计算并保存remaining。 */
-    return (front & 3u) && ((remaining & (remaining - 1u)) || (*history & 3u) == 3u);  /* 按接口类型返回(front & 3u) && ((remaining & (remaining - 1u)) || (*history & 3u) == 3u)。 */
+    uint8_t remaining;
+    *history = (uint8_t)(((*history << 1) | (split != 0)) & 31u);
+    remaining = *history & (*history - 1u);  /* 去掉最低的一个 1，检查是否还剩至少两个 1。 */
+    return visible && ((remaining & (remaining - 1u)) || (*history & 3u) == 3u);
 }
 
 /* 每次连续观察到同侧窄线，从首次观察的节拍计算附加半差速。
@@ -722,24 +734,32 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     static uint8_t departed_ticks, sweep_bits, final_display;  /* 跨调用保留离开上个路口的窄线拍数、短时扫过的探头集合、final_display。 */
     static uint32_t sweep_start;  /* 跨调用保留扫掠起点。 */
     uint8_t transverse = 0;  /* 清零或复位横线确认标志。 */
-    static uint8_t tangent_ticks, tangent_history;  /* 跨调用保留tangent_ticks、tangent_history。 */
+    static uint8_t tangent_ticks, tangent_history;
+    static uint8_t fork_motion_hold;    /* 最近有实测里程时，一帧重复值不允许退回纯光电判据。 */
+    static uint32_t first_fork_mm;       /* 入口第一个分叉的里程，抑制同一片胶带重复计数。 */
+    static uint8_t exit_branch;          /* 出口已确认后，保留右侧直线这条支路。 */
+    static uint8_t entry_edge;       /* 记录第一个分叉处，外探头和中央探头相邻几拍的扫线顺序。 */
+    enum { SWEEP_NONE, SWEEP_MIXED, SWEEP_CLEAN }; /* 没有扫线、与原弧重叠、清晰扫线。 */
+    static uint8_t rear_shape;     /* 记录上一次可信位图，短暂落在两探头之间时保留。 */
+    static uint8_t rear_swept;     /* 弱证据需要额外的轮程确认，不能单独决定出环。 */
     static uint8_t loop_entered, loop_clear, loop_exit_armed;  /* 跨调用保留loop_entered、环形段离开确认、loop_exit_armed。 */
-    enum { WAIT_REAR_FORK, CLEAR_REAR_FORK, WAIT_FRONT_FORK };  /* 按书写顺序给各阶段编号，首项默认从零开始。 */
+    enum { WAIT_REAR_FORK, CLEAR_REAR_FORK, WAIT_FRONT_FORK };  /* 见后方岔口、离开它、等前方出口。 */
     static uint8_t fork_phase, fork_clear_ticks;  /* 跨调用保留分叉阶段、分叉离开确认拍数。 */
-    static uint32_t rear_fork_mm;  /* 跨调用保留rear_fork_mm。 */
+    static uint32_t rear_fork_mm;   /* 后方交点的轮程，用于分开两次扫线。 */
     static uint8_t rear_arc_seen;  /* 跨调用保留rear_arc_seen。 */
     static uint8_t rear_right_ticks;  /* 孤立右侧信号与随后短白的连续拍数。 */
     uint8_t rear_arc_hold = 0;  /* 只在本拍维持左弧。 */
     static uint8_t ring_noise_hold;  /* 跨调用保留ring_noise_hold。 */
-    static uint8_t near_lower_tangent;  /* 跨调用保留near_lower_tangent。 */
+    static uint8_t near_lower_tangent; /* 左右轮行程接近一整圈。仍须看见实际出口。 */
     static uint8_t entry_crossed_center, opposite_ticks;  /* 入环强转期间记录是否已经扫过中央。 */
     static uint8_t branch_turn_ticks;  /* 跨调用保留分支转向拍数。 */
     static uint32_t lower_entry_tick, lower_entry_frame;  /* 跨调用保留下环入口时刻、下环入口帧。 */
-    /* 入圆时刻左右前轮累计计数：两者之差就是车身转过的弧长（=轮距×转角）。
-     * lower_entry_mm 只在某一路前轮没有回传时用作退路门槛。 */
+    /* 在入环时保存左右前轮计数。两侧位移差约等于轮距乘转角。
+     * distance_mm 只累计左前轮的绝对轮程，用于分叉间隔和单轮退路。 */
     static uint32_t lower_entry_mm, lower_entry_outer, lower_entry_inner;  /* 跨调用保留下环入口毫米、下环入口外侧、下环入口内侧。 */
     uint8_t committing;  /* 声明committing。 */
     uint8_t mask, fork, cross_pattern, inner_entry;  /* 声明选出的支路线形、分叉线形、横向交叉证据、内侧入环证据。 */
+    uint8_t leaving_entry = 0;
     static uint8_t junction_slow_ticks, junction_votes, entry_votes;  /* 跨调用保留junction_slow_ticks、junction_votes、入口确认票数。 */
     static uint8_t exit_fork_votes;  /* 跨调用保留出口分叉确认票数。 */
     uint8_t exit_fork_seen = 0;  /* 清零或复位出口分叉已检测标志。 */
@@ -808,7 +828,9 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         servo_radar_step(g_control_ticks, echo, radar_allow);  /* 控制舵机 servo_radar_step。 */
     }
     /* 绕障扫掠：从标定的正前角向右分步扫描，整趟结果交给避障。 */
-    int16_t sweep_side = servo_sweep_step(g_control_ticks, echo);  /* 处理当前回波并推进侧扫，写入扫掠侧向。 */
+    /* 步进函数收到本次回波后可能立刻转到下一角度。先保存发回波那一侧的角度。 */
+    uint8_t measured_deg = servo_get_angle();
+    int16_t sweep_side = servo_sweep_step(g_control_ticks, echo);
     {
         int16_t sweep_min;  /* 声明扫掠最小。 */
         uint8_t sweep_deg;  /* 声明扫掠角度。 */
@@ -830,7 +852,10 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         g_car.avoid.side_cm = -1;  /* 计算并保存侧向厘米。 */
         if ((g_car.avoid.state == AVOID_PARALLEL || g_car.avoid.state == AVOID_BYPASS) &&
             (servo_sweep_active() || servo_side_ready()))  /* 所列条件同时成立时。 */
-            g_car.avoid.side_cm = side_echo;  /* 设置侧向厘米，取值为侧向回波。 */
+        {
+            g_car.avoid.side_cm = side_echo;
+            g_car.avoid.side_deg = measured_deg;
+        }
         if (servo_busy || !servo_at_front()) echo = -1;  /* 任一条件成立时，计算并保存前方回波距离。 */
 #if USE_BLUETOOTH  /* 编译时选择对应实现。 */
         /* 绕障平行/越障段向右看障碍时，把侧向距离上报便于观察。 */
@@ -1147,7 +1172,8 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         }
     }
     /* 下圆出口只用左二、中央、右二选线；完整五位仍用于终点与遥测。 */
-    if (route == UPPER_IN && (crossing || leaving_loop)) physical_mask &= 0x0Eu;  /* 所列条件同时成立时，前排滤波后的黑线位图按掩码保留指定位。 */
+    if (route == UPPER_IN && (crossing || leaving_loop))
+        physical_mask = tangent_line(physical_mask, exit_branch);
     /* 普通循迹刚接管时仍可能跨在原入口。只在这一排间距内选取
      * 靠直线的一簇；保留真实单侧窄线，下一处普通弯仍能及时纠偏。 */
     if (filter_old_entry) {  /* filter_old_entry非零时。 */
@@ -1159,17 +1185,34 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         else if (physical_mask == 18u || physical_mask == 22u)  /* 前面分支未命中，任一条件成立时。 */
             physical_mask &= 6u;  /* 前排滤波后的黑线位图按掩码保留指定位。 */
     }
-    /* 过后方直线时，右一或右二可能单独压住直线，环线落在探头间隙。
-     * 保留 sampled_mask 给记录，选线时按短暂缺线处理，避免锁定右弯或误计分叉。
-     * 左侧或中央一见线即交回原算法，真正的左右分叉仍按原始线形投票。 */
-    if (route == LOWER_OUT && loop_exit_armed && fork_phase != WAIT_FRONT_FORK &&
-        !rejoining && !obstacle_nearby && !(physical_mask & 7u) &&
-        (physical_mask || rear_right_ticks)) {
-        uint8_t window = (fork_phase == CLEAR_REAR_FORK ? 240u : 100u) / CONTROL_PERIOD_MS;
+
+    /* 转入环岛的一瞬，前排绕车身中心扫过原直线。车头偏移超过外探头跨度
+     * 后才离开重叠区。以两轮行程差估算转角，内轮里程再提供独立的释放条件。 */
+    if (route == LOWER_OUT && !loop_exit_armed && g_car.pace.valid_motion &&
+        lower_entry_mm - first_fork_mm >= SENSOR_ROW_GAP_MM / 2u &&
+        g_car.odom.distance_mm - lower_entry_mm < SENSOR_ROW_GAP_MM / 2u &&
+        g_control_ticks - lower_entry_tick < TURN_TIMEOUT_TICKS / 4u) {
+        uint32_t l = encoder_step((uint32_t)at8236_encoder_total(AT8236_CH_FL), lower_entry_inner);
+        uint32_t r = encoder_step((uint32_t)at8236_encoder_total(AT8236_CH_FR), lower_entry_outer);
+        uint32_t arc = (AVOID_TRACK_MM * 3u / 10u) * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;
+        leaving_entry = r <= l || r - l < arc;
+        if (leaving_entry) physical_mask &= 7u;
+    }
+    /* 在后方直线附近，右侧孤立见线可能只是横线扫过。只在有进度证据、
+     * 且没有避障和已锁定的急转时，提前保护短暂的外探头跳变。
+     * 保留原始 sampled_mask 给分叉识别与记录，选线时仍可使用真正的中央线。 */
+    if (route == LOWER_OUT && !rejoining && !obstacle_nearby &&
+        ((loop_exit_armed && fork_phase != WAIT_FRONT_FORK &&
+          !(physical_mask & 7u) && (physical_mask || rear_right_ticks)) ||
+         (g_car.pace.valid_motion && !corner &&
+          g_car.odom.distance_mm - lower_entry_mm >= 2u * LOWER_RING_RADIUS_MM &&
+          (physical_mask & 16u) && (!loop_exit_armed || !(physical_mask & 7u))))) {
+        uint8_t window = (!loop_exit_armed ? 600u :
+                          fork_phase == CLEAR_REAR_FORK ? 240u : 100u) / CONTROL_PERIOD_MS;
         if (rear_right_ticks < 255u) rear_right_ticks++;
         if (rear_right_ticks <= window) {
             rear_arc_hold = 1;
-            physical_mask = 0;
+            physical_mask &= 4u;
             direction = -1;  /* 短白期间继续向左跟弧。 */
         }
     } else rear_right_ticks = 0;
@@ -1190,21 +1233,41 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
          (route == LOWER_OUT && loop_exit_armed && fork_phase == WAIT_FRONT_FORK)) &&
         left_fork_shape(front_sample_now, front_center_age))
         fork_preview = split_left ? 2u : 1u;
-    /* 从地图左向右，圆的两个切点都在车身左侧。第一个沿底边走，
-     * 等侧线真正释放才开放第二个入口，不能把同一片黑线数两次。 */
+    /* 入环先直过第一处分叉，再沿第二处分叉左转。运动反馈有效时要求
+     * 至少走一个前后排距，防止同一条宽胶带被数成两个入口。 */
     if (route == LOWER_FIRST && crossing_armed && !exit_guard && !crossing) {  /* 所列条件同时成立时。 */
-        tangent_history=(uint8_t)(((tangent_history<<1) | !!split_left) & 15u);  /* 左移到对应位再参与计算，写入tangent_history。 */
-        if (split_left) {  /* split_left非零时。 */
-            /* 四拍里允许一拍探头落进间隙。 */
-            if (((tangent_history & 3u) == 3u && (groups & (groups - 1u))) || tangent_history==7u || tangent_history==11u || tangent_history==13u || tangent_history==15u) {  /* 所列条件同时成立时。 */
-                route = LOWER_CLEAR;  /* 设置当前赛道路段，取值为两分叉之间。 */
+        uint8_t bridged = 0;
+        /* 两条线有时恰好落在相邻的采样时刻。外探头已有两拍证据，且没有
+         * 经过左二单线就跳到中央，才作为第一处分叉。仍须看到独立的第二处分叉。 */
+        if (g_car.pace.valid_motion && (physical_mask & 1u) && !(physical_mask & 28u)) {
+            if (entry_edge < 2u) entry_edge++;
+            else entry_edge = 2u;
+        } else if (g_car.pace.valid_motion && !physical_mask && entry_edge >= 2u && entry_edge < 4u) {
+            /* 细线落到探头间隙时，最多跨过两拍全白。长时间空白不算分叉。 */
+            entry_edge++;
+        } else {
+            bridged = g_car.pace.valid_motion && entry_edge >= 2u && (physical_mask & 4u) && !(physical_mask & 24u);
+            entry_edge = 0;
+        }
+        tangent_history = (uint8_t)(((tangent_history << 1) | !!split_left) & 15u);
+        if (split_left || bridged) {
+            if (bridged || ((tangent_history & 3u) == 3u && (groups & (groups - 1u))) ||
+                tangent_history == 7u || tangent_history == 11u ||
+                tangent_history == 13u || tangent_history == 15u) {
+                route = LOWER_CLEAR;
+                first_fork_mm = g_car.odom.distance_mm;
+                fork_motion_hold = g_car.pace.valid_motion ? PACE_STALE_MS / CONTROL_PERIOD_MS : 0u;
                 tangent_ticks = 0;  /* 清零或复位tangent_ticks。 */
             }
             /* 继续跟右边的底线，保留车身偏离时的纠偏信息。 */
             mask &= 0x1cu;  /* 选出的支路线形按掩码保留指定位。 */
         } else tangent_ticks = 0;  /* 前面分支未命中，清零或复位tangent_ticks。 */
     } else if (route == LOWER_CLEAR) {  /* 前面分支未命中，当前赛道路段等于两分叉之间时。 */
-        if (single_line) {  /* 单簇窄线标志非零时。 */
+        /* 短暂丢帧时保留两分叉的里程间隔。一直没有可信反馈才允许靠线形区分。 */
+        if (g_car.pace.valid_motion) fork_motion_hold = PACE_STALE_MS / CONTROL_PERIOD_MS;
+        else if (fork_motion_hold) fork_motion_hold--;
+        if (single_line && (mask & 14u) &&
+            (!fork_motion_hold || g_car.odom.distance_mm - first_fork_mm >= SENSOR_ROW_GAP_MM)) {
             if (++tangent_ticks >= 3u) {  /* 检查经过的节拍是否满足时间限制。 */
                 route = LOWER_IN;  /* 设置当前赛道路段，取值为下环入口。 */
                 tangent_ticks = 0;  /* 清零或复位tangent_ticks。 */
@@ -1339,8 +1402,8 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         }
         /* 一次全黑只触发一次直行；持续黑区不能不断重启计时。
          * 直行期间仍逐周期采样，结束当拍就按最新读数重新判线。 */
-        /* 选过一次分支后，先确认已经沿单线离开入口。下次遇到
-         * 分叉优先走直行出口，避免每绕一圈都重复相同的选路。 */
+        /* 确认已经离开入口，才按两轮转角开放出口检测。圆弧上前后排不会同时
+         * 居中，用中排居中作为硬条件会使车辆一直停留在 RING IN。 */
         if (loop_entered && !loop_exit_armed) {  /* 所列条件同时成立时。 */
             /* 离开切点和最短入圆时间分别确认。一旦沿真实单线前行过，
              * 后面一次宽线/急弯不应抹掉这个事实。 */
@@ -1348,7 +1411,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             uint32_t inner = encoder_step((uint32_t)at8236_encoder_total(AT8236_CH_FL), lower_entry_inner);  /* 计算跨计数器回绕的脉冲差，写入内侧。 */
             if (loop_clear < 30u) {  /* 环形段离开确认小于30u时。 */
                 if ((!corner || !branch_lock) && single_line && output_left + output_right > 0 &&
-                    (!mid_valid || abs_i16(mid_error) <= 100)) loop_clear++;  /* 所列条件同时成立时，环形段离开确认加一。 */
+                        (physical_mask & 14u)) loop_clear++;
                 else if (loop_clear) loop_clear--; /* 短暂扫到边缘时逐拍扣减单线证据。 */
             }
             if (loop_clear >= 30u && g_control_ticks - lower_entry_tick >= LOWER_EXIT_DELAY_TICKS &&
@@ -1367,27 +1430,84 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
          * 最长保护窗口结束后，横跨两端的路口仍可按正常规则接管。 */
         committing = corner && branch_lock &&
             (g_control_ticks - corner_since) * CONTROL_PERIOD_MS < BRANCH_GUARD_MS;  /* 计算并保存committing。 */
-        /* 斜入十字可能先看到单侧支线。两端持续同时压线时允许纠正
-         * 先前的入弯判断，单拍扫过两端仍受入弯保护。 */
-        /* 主循环逐拍消费滤波结果。同一分叉持续见黑、短白或闪烁均不能数两次。 */
-        if (route == LOWER_OUT && loop_exit_armed && !rejoining) {  /* 所列条件同时成立时。 */
-            if (fork_phase == CLEAR_REAR_FORK) {  /* 分叉阶段等于CLEAR_REAR_FORK时。 */
-                if (single_line && !split_left && (physical_mask & 14u) && !(physical_mask & 17u)) {  /* 所列条件同时成立时。 */
-                    if (physical_mask & 2u) rear_arc_seen = 1;  /* 按位检查指定信号，依据结果决定是否执行，将rear_arc_seen置为1。 */
-                    if (fork_clear_ticks < ARC_CENTER_TICKS) fork_clear_ticks++;  /* 分叉离开确认拍数小于ARC_CENTER_TICKS时，分叉离开确认拍数加一。 */
-                    /* 可能沿后方直线连续读到中央；还应看到左弧或实走半个探头排距。 */
-                    if (fork_clear_ticks >= ARC_CENTER_TICKS && (rear_arc_seen ||
-                        g_car.odom.distance_mm - rear_fork_mm >= SENSOR_ROW_GAP_MM / 2u))  /* 所列条件同时成立时。 */
-                        fork_phase = WAIT_FRONT_FORK;  /* 设置分叉阶段，取值为WAIT_FRONT_FORK。 */
-                } else { fork_clear_ticks = 0; rear_arc_seen = 0; }  /* 前面分支未命中，清零或复位分叉离开确认拍数，清零或复位rear_arc_seen。 */
-            } else if (ring_fork_seen(&exit_fork_votes, split_left, physical_mask)) {  /* 前面分支未命中，按位检查指定信号，依据结果决定是否执行。 */
-                exit_fork_votes = 0;  /* 清零或复位出口分叉确认票数。 */
-                if (fork_phase == WAIT_REAR_FORK) {  /* 分叉阶段等于WAIT_REAR_FORK时。 */
-                    fork_phase = CLEAR_REAR_FORK;  /* 设置分叉阶段，取值为CLEAR_REAR_FORK。 */
-                    fork_clear_ticks = 0;  /* 清零或复位分叉离开确认拍数。 */
-                    rear_arc_seen = 0;  /* 清零或复位rear_arc_seen。 */
-                    rear_fork_mm = g_car.odom.distance_mm;  /* 设置rear_fork_mm，取值为距离毫米。 */
-                } else exit_fork_seen = 1;  /* 前面分支未命中，将出口分叉已检测标志置为1。 */
+        /* 先跨过后方直线，再分离出一段单线，最后才接受前方直线。
+         * 右端信号参与记录，但只有在进度与线形相互印证时才能触发出岛。 */
+        if (route == LOWER_OUT && loop_exit_armed && !rejoining) {
+            uint8_t moving = g_car.pace.valid_motion;
+            uint8_t separated = (groups & (groups - 1u)) != 0;
+            uint8_t right_split = moving && separated && (physical_mask & 24u);
+            uint8_t right_edge = moving && (sampled_mask & 16u);
+            uint8_t right_pair = sampled_mask & 24u; /* 单独取右二、右一两位。 */
+            uint32_t distance = g_car.odom.distance_mm - rear_fork_mm;
+            /* 若早先遇到的是干扰，真正的后方直线可能现在才扫到右一。
+             * 右侧单独来线要同时有转角和扫线证据，左右都有线时可二选一。
+             * 仅左二曾压线不能证明经过了后方交点，遇到干扰后它也会短暂见黑。 */
+            uint8_t confirmed = (sampled_mask & 3u) ?
+                (near_lower_tangent || rear_swept) :
+                (rear_swept && (near_lower_tangent ||
+                    (right_pair == 24u && distance >= SENSOR_ROW_GAP_MM)));
+            uint8_t rear_edge = right_edge && (fork_phase == WAIT_REAR_FORK || !confirmed);
+            uint8_t split = split_left || right_split || rear_edge;
+
+            if (fork_phase == CLEAR_REAR_FORK) {
+                /* 右一重新出现时，把距离起点放在它的上升沿。若每拍都重置，
+                 * 再宽的线看起来也只有零毫米。已确认扫线则不再重置。 */
+                if (sampled_mask & 16u) {
+                    if (!rear_swept && !(rear_shape & 16u)) {
+                        rear_fork_mm = g_car.odom.distance_mm;
+                        distance = 0;
+                    }
+                    fork_clear_ticks = 0;
+                }
+                /* 右一持续命中且右二变化，或右侧两点一起走过两个探头间距，
+                 * 都能支持后方交点确实存在。若右一直接跳到右二，另外三位必须
+                 * 保持不变。中线或左侧仍见黑时，两条线可能重叠，只记弱证据。 */
+                if (((rear_shape & right_pair & 16u) && (rear_shape & 24u) != right_pair) ||
+                    (right_pair == 24u && distance >= 2u * FRONT_PITCH_MM))
+                    rear_swept = SWEEP_CLEAN;
+                else if (!rear_swept && (rear_shape & 16u) && right_pair == 8u &&
+                     ((rear_shape ^ sampled_mask) & 7u) == 0u &&
+                     distance >= FRONT_PITCH_MM)
+                    rear_swept = (rear_shape & 7u) ? SWEEP_MIXED : SWEEP_CLEAN;
+                /* 右一持续一个探头间距之后才允许跨越空白。否则一闪而过的
+                 * 右一会与稍后重新出现的右二拼成一次并不存在的扫线。 */
+                if ((sampled_mask && (sampled_mask != (rear_shape & 7u) || fork_clear_ticks >= 2u)) ||
+                    distance < FRONT_PITCH_MM ||
+                    distance >= SENSOR_ROW_GAP_MM / 2u) rear_shape = sampled_mask;
+                if ((single_line && (physical_mask & 14u) && !(physical_mask & 17u)) ||
+                    (rear_swept && sampled_mask == 8u)) {
+                    if (physical_mask == 2u) rear_arc_seen = 1;
+                    if (fork_clear_ticks < ARC_CENTER_TICKS) fork_clear_ticks++;
+                    if (fork_clear_ticks >= ARC_CENTER_TICKS &&
+                        (distance >= SENSOR_ROW_GAP_MM / 2u || (!moving && rear_arc_seen)))
+                        fork_phase = WAIT_FRONT_FORK;
+                } else if (!physical_mask && fork_clear_ticks) {
+                    fork_clear_ticks--;  /* 探头间的窄白缝不抹掉全部记录。 */
+                } else {
+                    fork_clear_ticks = 0;
+                    rear_arc_seen = 0;
+                }
+            } else {
+                /* 在有里程的情况下，还可能是两条胶带已经粘成一簇。要有额外
+                 * 一排探头的前进量，才允许由正在向右展开的线代替分离的两簇。 */
+                uint8_t continuing = fork_phase == WAIT_FRONT_FORK && moving &&
+                    rear_swept && (near_lower_tangent || rear_swept == SWEEP_CLEAN) &&
+                    (physical_mask & 24u) &&
+                    distance >= SENSOR_ROW_GAP_MM;
+                uint8_t visible = (physical_mask & 3u) || right_split || rear_edge || continuing;
+                if (ring_fork_seen(&exit_fork_votes, split || continuing, visible)) {
+                    exit_fork_votes = 0;
+                    if (fork_phase == WAIT_REAR_FORK || rear_edge) {
+                        fork_phase = CLEAR_REAR_FORK;
+                        fork_clear_ticks = rear_arc_seen = 0;
+                        rear_fork_mm = g_car.odom.distance_mm;
+                        rear_shape = sampled_mask;
+                        rear_swept = SWEEP_NONE;
+                    } else {
+                        exit_fork_seen = 1;
+                        exit_branch = moving;
+                    }
+                }
             }
         } else {  /* 前面分支未命中。 */
             exit_fork_votes = fork_clear_ticks = 0;  /* 计算并保存出口分叉确认票数。 */
@@ -1464,13 +1584,18 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 ring_event = "R7 RETURN ";  /* 计算并保存OLED路线提示。 */
             }
             if (route == UPPER_IN) {  /* 当前赛道路段等于连接段时。 */
-                exit_last_offset = 0; exit_line_tick = g_control_ticks;  /* 清零或复位出口上次偏移量，设置出口黑线时刻，取值为累计控制拍数。 */
+                /* 预判出口的两拍已逐渐收小差速。接续实际发送值，不能再读旧圆弧的满差速。 */
+                if (g_car.pace.valid_motion) {
+                    previous_left = output_left = g_car.pace.left;
+                    previous_right = output_right = g_car.pace.right;
+                }
+                exit_last_offset = 0; exit_line_tick = g_control_ticks;
                 exit_front_blank_ticks = 0;  /* 清零或复位exit_front_blank_ticks。 */
                 exit_seek_ticks = exit_seek_center = 0;  /* 计算并保存exit_seek_ticks。 */
-                /* 判定切点的这一拍也立即切换到三路视野。 */
-                physical_mask &= 0x0Eu;  /* 前排滤波后的黑线位图按掩码保留指定位。 */
+                /* 本拍就交给出口选线，防止继续沿着圆弧的左侧支路加力。 */
+                physical_mask = tangent_line(physical_mask, exit_branch);
                 mask = physical_mask;  /* 设置选出的支路线形，取值为前排滤波后的黑线位图。 */
-                single_line = mask == 2u || mask == 4u || mask == 6u || mask == 8u || mask == 12u;  /* 计算并保存单簇窄线标志。 */
+                single_line = physical_mask != 0u && physical_mask != 14u && physical_mask != 10u;
                 sensor_select(&g_car.sensor, mask);  /* 从当前位图计算线位、偏差和丢线标志。 */
                 ring_event = "RING OUT  ";  /* 计算并保存OLED路线提示。 */
                 last_exit_fork_mm = connector_start = connector_motion_mm = g_car.odom.distance_mm;  /* 计算并保存上次出口分叉毫米。 */
@@ -1563,7 +1688,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 (g_car.odom.distance_mm - last_exit_fork_mm >= SENSOR_ROW_GAP_MM ||
                  (mid_valid && exit_centered >= 100u &&
                   g_control_ticks - connector_motion_tick >= 1000u / CONTROL_PERIOD_MS));  /* 按条件选择两个候选值之一，写入release。 */
-            if (exit_front_centered >= 100u ||
+            if ((exit_front_centered >= 100u && (!exit_branch || !g_car.pace.valid_motion)) ||
                 (exit_front_centered >= 25u &&
                  g_car.odom.distance_mm - last_exit_fork_mm >= SENSOR_ROW_GAP_MM))  /* 所列条件同时成立时。 */
                 release = 1;  /* 将release置为1。 */
@@ -1600,85 +1725,97 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             } else clear_count = 0;  /* 前面分支未命中，清零或复位离开确认计数。 */
         }
         if (route == UPPER_IN && (crossing || leaving_loop)) {  /* 所列条件同时成立时。 */
-            /* 下圆切点已确认。中央和左圆弧同时入眼时中央优先；
-             * 左一、左二孤立出现不能用来更新出口方向记忆。 */
-            int16_t offset = 0;  /* 清零或复位偏移量。 */
-            int8_t side = single_line && !(physical_mask & 4u) ?
-                          ((physical_mask & 3u) ? -1 : 1) : 0;  /* 按条件选择两个候选值之一，写入侧向。 */
-            /* 一闪而过的侧支不改变方向。连续偏在同侧或两排一致时，
-             * 出口线本身已偏向车侧，需要跟回来；左右对称处理。 */
-            uint8_t paired = physical_mask == 12u;  /* 计算并保存paired。 */
-            /* 切点处前排已到出口，中排还落后120mm，可能仍在旧圆弧上。
-             * 编码器停更时最多保护1秒；期间允许右二轻修，避免向左追旧弧。 */
+            /* 切点时前排先走上直线，车身仍在圆弧内。没有双轮运动证据时
+             * 按中间三路和持续的同侧线纠偏，有证据时跟随已选择的出口支路。 */
             tangent_guard = g_car.odom.distance_mm - connector_start < SENSOR_ROW_GAP_MM &&
-                (g_control_ticks - crossing_start) * CONTROL_PERIOD_MS < 1000u;  /* 计算并保存切点防回卷保护。 */
-            if (paired) {  /* paired非零时。 */
-                /* 中央和相邻内探头同亮是一簇偏心的线。完全拉直会错过第一拍偏移。 */
-                exit_side = physical_mask == 6u ? -1 : 1;  /* 设置出口侧向，取值为按条件选择两个候选值之一。 */
-                exit_side_ticks = 2u;  /* 设置出口侧向拍数，取值为2u。 */
-                offset = exit_side * 50;  /* 计算并保存偏移量。 */
-                exit_last_offset = offset;  /* 设置出口上次偏移量，取值为偏移量。 */
-                exit_line_tick = g_control_ticks;  /* 设置出口黑线时刻，取值为累计控制拍数。 */
-            } else if (side) {  /* 前面分支未命中，侧向非零时。 */
-                if (side != exit_side) {  /* 侧向不等于出口侧向时。 */
-                    exit_side_ticks = 0;  /* 清零或复位出口侧向拍数。 */
-                    exit_last_offset = 0; /* 换侧待确认期间，短白不能恢复旧侧转向。 */
+                            (g_control_ticks - crossing_start) * CONTROL_PERIOD_MS < 1000u;
+            if (exit_branch) {
+                int16_t front = physical_mask ? g_car.sensor.error : exit_last_offset;
+                int16_t body = mid_valid ? mid_error : 0;
+                int16_t wanted;
+
+                /* 两排误差的差值反映航向。刚过分叉时前排左支和中排右偏
+                 * 仍可能来自旧圆弧，先让车身走过半个排距，再放开这两个方向。 */
+                if (!physical_mask && !front) body = 0;
+                if (g_car.odom.distance_mm - connector_start < SENSOR_ROW_GAP_MM / 2u) {
+                    if (front < 0) front = 0;
+                    if (body > 0) body = 0;
                 }
-                exit_side = side;  /* 设置出口侧向，取值为侧向。 */
-                if (exit_side_ticks < 20u) exit_side_ticks++;  /* 出口侧向拍数小于20u时，出口侧向拍数加一。 */
-                /* 左二可能仍压着旧圆弧。只有中排也持续偏左才采纳左转。 */
-                if ((side > 0 || (!tangent_guard && mid_valid && mid_error <= -75)) &&
-                    (exit_side_ticks >= 8u ||
-                    (exit_side_ticks >= 3u && exit_last_offset * side > 0) ||
-                    (exit_side_ticks >= 3u && mid_valid && side * mid_error >= 75))) {  /* 所列条件同时成立时。 */
-                    offset = g_car.sensor.error;  /* 设置偏移量，取值为偏差。 */
-                    exit_last_offset = offset;  /* 设置出口上次偏移量，取值为偏移量。 */
-                    exit_line_tick = g_control_ticks;  /* 设置出口黑线时刻，取值为累计控制拍数。 */
+                if (physical_mask) exit_last_offset = front;
+                wanted = (int16_t)((body - 3 * front) / 7);
+                if (wanted > 48) wanted = 48;
+                if (wanted < -48) wanted = -48;
+                if (!physical_mask && exit_front_blank_ticks >= 120u / CONTROL_PERIOD_MS) {
+                    /* 沿最后见线的一侧轻扫一次，再反向找线。下方还有丢线时限。 */
+                    int16_t nudge = front < 0 ? 22 : -22;
+                    wanted = exit_front_blank_ticks < 340u / CONTROL_PERIOD_MS ? nudge : -nudge;
                 }
-            } else {  /* 前面分支未命中。 */
-                exit_side_ticks = 0;  /* 清零或复位出口侧向拍数。 */
-                if (physical_mask & 4u) {  /* 按位检查指定信号，依据结果决定是否执行。 */
-                    exit_last_offset = 0;  /* 清零或复位出口上次偏移量。 */
-                    exit_line_tick = g_control_ticks;  /* 设置出口黑线时刻，取值为累计控制拍数。 */
-                } else if (!physical_mask && mid_valid && abs_i16(mid_error) <= 50)  /* 前面分支未命中，所列条件同时成立时。 */
-                    offset = 0;  /* 清零或复位偏移量。 */
-                else if (!physical_mask &&
-                           (g_control_ticks - exit_line_tick) * CONTROL_PERIOD_MS <= 120u)  /* 前面分支未命中，所列条件同时成立时。 */
-                    offset = exit_last_offset;  /* 设置偏移量，取值为出口上次偏移量。 */
-            }
-            /* 切点处探头可能从最外路直接跳到中央。限制转向幅度和
-             * 每拍增量；居中或分簇时快速卸掉差速，避免惯性带过直线。 */
-            {
-                /* 持续偏到单独内路才加强转向；回中附近保持原增益。 */
-                int16_t wanted = STEER_SIGN * offset / (abs_i16(offset) >= 100 ? 4 : 6);  /* 按条件选择两个候选值之一，写入wanted。 */
-                int16_t step = offset ? 4 : 8;  /* 设置步长，取值为按条件选择两个候选值之一。 */
-                /* 前排选出口，中排校正车身朝向。中央压线但底盘偏斜时，
-                 * 使用前后偏差之差；孤立右外线和分簇期间不采纳此修正。 */
-                int8_t heading_side = 0;  /* 清零或复位航向侧向。 */
-                if (!tangent_guard && mid_valid && single_line && physical_mask != 6u &&
-                    (physical_mask != 2u || offset < 0) && (physical_mask & 14u) &&
-                    abs_i16(offset - mid_error) > 50) {  /* 所列条件同时成立时。 */
-                    int16_t heading = STEER_SIGN * (offset - mid_error) / 5;  /* 计算并保存航向。 */
-                    heading_side = heading > 0 ? 1 : -1;  /* 设置航向侧向，取值为按条件选择两个候选值之一。 */
-                    if (exit_heading_side != heading_side) exit_heading_votes = 0;  /* 出口航向侧向不等于航向侧向时，清零或复位出口航向确认票数。 */
-                    if (exit_heading_votes < 5u) exit_heading_votes++;  /* 出口航向确认票数小于5u时，出口航向确认票数加一。 */
-                    if (heading > 24) heading = 24;  /* 航向超过24时，设置航向，取值为24。 */
-                    if (heading < -24) heading = -24;  /* 求出判断式，非零才执行分支，计算并保存航向。 */
-                    if (exit_heading_votes >= 5u) wanted += heading;  /* 出口航向确认票数达到或超过5u时，wanted累加右侧增量。 */
-                } else exit_heading_votes = 0;  /* 前面分支未命中，清零或复位出口航向确认票数。 */
-                exit_heading_side = heading_side;  /* 设置出口航向侧向，取值为航向侧向。 */
-                if (abs_i16(offset) >= 100) {  /* 求出判断式，非零才执行分支。 */
-                    if (wanted > 36) wanted = 36;  /* wanted超过36时，设置wanted，取值为36。 */
-                    if (wanted < -36) wanted = -36;  /* 求出判断式，非零才执行分支，计算并保存wanted。 */
+                lower_exit_steer = approach_command(lower_exit_steer, wanted, 5, 5);
+            } else {
+                int16_t offset = 0;
+                int8_t side = single_line && !(physical_mask & 4u) ?
+                              ((physical_mask & 3u) ? -1 : 1) : 0;
+                /* 没有可靠轮程，须有同侧连续读数或中排印证，避免追到左边旧弧。 */
+                if (physical_mask == 12u) {
+                    exit_side = 1;
+                    exit_side_ticks = 2u;
+                    offset = exit_last_offset = 50;
+                    exit_line_tick = g_control_ticks;
+                } else if (side) {  /* 前面分支未命中，侧向非零时。 */
+                    if (side != exit_side) {  /* 侧向不等于出口侧向时。 */
+                        exit_side_ticks = 0;  /* 清零或复位出口侧向拍数。 */
+                        exit_last_offset = 0; /* 换侧待确认期间，短白不能恢复旧侧转向。 */
+                    }
+                    exit_side = side;  /* 设置出口侧向，取值为侧向。 */
+                    if (exit_side_ticks < 20u) exit_side_ticks++;  /* 出口侧向拍数小于20u时，出口侧向拍数加一。 */
+                    /* 左二可能仍压着旧圆弧。只有中排也持续偏左才采纳左转。 */
+                    if ((side > 0 || (!tangent_guard && mid_valid && mid_error <= -75)) &&
+                        (exit_side_ticks >= 8u ||
+                        (exit_side_ticks >= 3u && exit_last_offset * side > 0) ||
+                        (exit_side_ticks >= 3u && mid_valid && side * mid_error >= 75))) {  /* 所列条件同时成立时。 */
+                        offset = g_car.sensor.error;  /* 设置偏移量，取值为偏差。 */
+                        exit_last_offset = offset;  /* 设置出口上次偏移量，取值为偏移量。 */
+                        exit_line_tick = g_control_ticks;  /* 设置出口黑线时刻，取值为累计控制拍数。 */
+                    }
                 } else {  /* 前面分支未命中。 */
-                    if (wanted > 26) wanted = 26;  /* wanted超过26时，设置wanted，取值为26。 */
-                    if (wanted < -26) wanted = -26;  /* 求出判断式，非零才执行分支，计算并保存wanted。 */
+                    exit_side_ticks = 0;  /* 清零或复位出口侧向拍数。 */
+                    if (physical_mask & 4u) {  /* 按位检查指定信号，依据结果决定是否执行。 */
+                        exit_last_offset = 0;  /* 清零或复位出口上次偏移量。 */
+                        exit_line_tick = g_control_ticks;  /* 设置出口黑线时刻，取值为累计控制拍数。 */
+                    } else if (!physical_mask && mid_valid && abs_i16(mid_error) <= 50)  /* 前面分支未命中，所列条件同时成立时。 */
+                        offset = 0;  /* 清零或复位偏移量。 */
+                    else if (!physical_mask &&
+                               (g_control_ticks - exit_line_tick) * CONTROL_PERIOD_MS <= 120u)  /* 前面分支未命中，所列条件同时成立时。 */
+                        offset = exit_last_offset;  /* 设置偏移量，取值为出口上次偏移量。 */
                 }
-                if (wanted > lower_exit_steer + step) lower_exit_steer += step;  /* 求出判断式，非零才执行分支，下环出口转向量累加右侧增量。 */
-                else if (wanted < lower_exit_steer - step) lower_exit_steer -= step;  /* 前面分支未命中，求出判断式，非零才执行分支，下环出口转向量扣除右侧量。 */
-                else lower_exit_steer = wanted;  /* 前面分支未命中，设置下环出口转向量，取值为wanted。 */
-                steer = lower_exit_steer;  /* 设置左右轮半差速，取值为下环出口转向量。 */
+                {
+                    int16_t wanted = STEER_SIGN * offset / (abs_i16(offset) >= 100 ? 4 : 6);
+                    int16_t step = offset ? 4 : 8;
+                    /* 方向连续五拍相同，才用前后位置差修正车头朝向。 */
+                    int8_t heading_side = 0;  /* 清零或复位航向侧向。 */
+                    if (!tangent_guard && mid_valid && single_line && physical_mask != 6u &&
+                        (physical_mask != 2u || offset < 0) && (physical_mask & 14u) &&
+                        abs_i16(offset - mid_error) > 50) {  /* 所列条件同时成立时。 */
+                        int16_t heading = STEER_SIGN * (offset - mid_error) / 5;  /* 计算并保存航向。 */
+                        heading_side = heading > 0 ? 1 : -1;  /* 设置航向侧向，取值为按条件选择两个候选值之一。 */
+                        if (exit_heading_side != heading_side) exit_heading_votes = 0;  /* 出口航向侧向不等于航向侧向时，清零或复位出口航向确认票数。 */
+                        if (exit_heading_votes < 5u) exit_heading_votes++;  /* 出口航向确认票数小于5u时，出口航向确认票数加一。 */
+                        if (heading > 24) heading = 24;  /* 航向超过24时，设置航向，取值为24。 */
+                        if (heading < -24) heading = -24;  /* 求出判断式，非零才执行分支，计算并保存航向。 */
+                        if (exit_heading_votes >= 5u) wanted += heading;  /* 出口航向确认票数达到或超过5u时，wanted累加右侧增量。 */
+                    } else exit_heading_votes = 0;  /* 前面分支未命中，清零或复位出口航向确认票数。 */
+                    exit_heading_side = heading_side;  /* 设置出口航向侧向，取值为航向侧向。 */
+                    if (abs_i16(offset) >= 100) {  /* 求出判断式，非零才执行分支。 */
+                        if (wanted > 36) wanted = 36;  /* wanted超过36时，设置wanted，取值为36。 */
+                        if (wanted < -36) wanted = -36;  /* 求出判断式，非零才执行分支，计算并保存wanted。 */
+                    } else {  /* 前面分支未命中。 */
+                        if (wanted > 26) wanted = 26;  /* wanted超过26时，设置wanted，取值为26。 */
+                        if (wanted < -26) wanted = -26;  /* 求出判断式，非零才执行分支，计算并保存wanted。 */
+                    }
+                    lower_exit_steer = approach_command(lower_exit_steer, wanted, step, step);
+                }
             }
+            steer = lower_exit_steer;
             direct_steer = 1;  /* 将direct_steer置为1。 */
             base = crossing ? LOOP_ALIGN_SPEED : BASE_SPEED_ALIGN;  /* 先以低速穿过切点，离开时再逐拍提速。 */
             /* 车头已经沿出口直线、两排同时居中时，平稳衔接下一段。
@@ -1692,11 +1829,11 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             /* 离线后继续等速前推会越走越远。先以小前进量沿最近确认的
              * 偏移纠正；连续无前排反馈后交还给正常丢线回扫。 */
             if (!physical_mask && !exit_seek_ticks) {  /* 所列条件同时成立时。 */
-                base = ARC_INNER_MIN / 2;  /* 计算并保存左右轮平均速度目标。 */
+                base = exit_branch ? BASE_SPEED_ALIGN : ARC_INNER_MIN / 2;
                 if (exit_front_blank_ticks < 255u) exit_front_blank_ticks++;  /* exit_front_blank_ticks小于255u时，exit_front_blank_ticks加一。 */
                 /* 中排仍居中时允许前排短暂跨过探头间隙，最长420ms。 */
                 if (exit_front_blank_ticks * CONTROL_PERIOD_MS >=
-                    (mid_valid && abs_i16(mid_error) <= 50 ? 420u : 180u)) {  /* 所列条件同时成立时。 */
+                    (exit_branch ? 650u : (mid_valid && abs_i16(mid_error) <= 50 ? 420u : 180u))) {
                     /* 切点后仍是直线。普通丢线回扫可能按入环方向左转，
                      * 因此继续由出口控制两轮，给车头一次有限的接线机会。 */
                     ring_event = "EXIT SEEK ";  /* 计算并保存OLED路线提示。 */
@@ -1709,10 +1846,17 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 /* 两侧旧圆弧不能重启计时。缓慢沿切线推进，只有明确的
                  * 右二单线才小幅向右修正，中央重新见线即收回差速。 */
                 base = ARC_INNER_MIN;  /* 设置左右轮平均速度目标，取值为ARC_INNER_MIN。 */
-                steer = physical_mask == 8u ? STEER_SIGN * 12 : 0;  /* 设置左右轮半差速，取值为按条件选择两个候选值之一。 */
+                steer = physical_mask == 8u ? STEER_SIGN * 12 : 0;
+                /* 已选中直线、前排恰好全白。中排近中心时抵消车尾偏角，
+                 * 否则小幅向出口侧回扫。仍受下方的找线时限约束。 */
+                if (exit_branch && !physical_mask) {
+                    if (mid_valid && abs_i16(mid_error) <= 50) steer = mid_error / 2;
+                    else steer = -16;
+                }
                 lower_exit_steer = steer;  /* 设置下环出口转向量，取值为左右轮半差速。 */
                 exit_last_offset = 0;  /* 清零或复位出口上次偏移量。 */
-                if (single_line && (physical_mask & 4u)) exit_seek_center++;  /* 所列条件同时成立时，exit_seek_center加一。 */
+                if (single_line && ((physical_mask & 4u) ||
+                    (exit_branch && (physical_mask & 10u)))) exit_seek_center++;
                 else exit_seek_center = 0;  /* 前面分支未命中，清零或复位exit_seek_center。 */
                 if (exit_seek_center >= 3u) {  /* exit_seek_center达到或超过3u时。 */
                     exit_seek_ticks = exit_front_blank_ticks = 0;  /* 计算并保存exit_seek_ticks。 */
@@ -1795,7 +1939,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
          * 符合双线特征，且当前仍可见左支，才实际锁定。 */
         inner_entry = 0;  /* 清零或复位内侧入环证据。 */
         if (route == LOWER_IN && crossing_armed && !exit_guard && !wide)  /* 所列条件同时成立时。 */
-            inner_entry = ring_fork_seen(&entry_votes, split_left, physical_mask);  /* 结合前排线形历史辨别圆环分叉，写入内侧入环证据。 */
+            inner_entry = ring_fork_seen(&entry_votes, split_left, physical_mask & 3u);
         else entry_votes = 0;  /* 前面分支未命中，清零或复位入口确认票数。 */
         if (route == LOWER_IN) candidate = inner_entry ? -1 : 0;  /* 当前赛道路段等于下环入口时，设置候选线位，取值为按条件选择两个候选值之一。 */
         follow_center = exit_guard && (g_car.sensor.raw & 0x04u) &&
@@ -1884,7 +2028,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                  (g_control_ticks - corner_since) >= LOWER_COMMIT_TICKS)) &&
                 (g_control_ticks - corner_since) * CONTROL_PERIOD_MS >= 100u &&
                 (g_car.sensor.raw & 0x04u) && !(g_car.sensor.raw & 0x11u) &&
-                (!road_curve || physical_mask == 4u)) {  /* 所列条件同时成立时。 */
+                (!road_curve || physical_mask == 4u) && !leaving_entry) {
                 if (corner_center < TURN_CENTER_CONFIRM) corner_center++;  /* 回中确认拍数小于TURN_CENTER_CONFIRM时，回中确认拍数加一。 */
             } else corner_center = 0;  /* 前面分支未命中，清零或复位回中确认拍数。 */
             /* 黑线在内探头与中央之间时，中央可能一直不亮。使用未经选支的
@@ -1913,7 +2057,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 (branch_lock && opposite_ticks >= 5u && branch_turn_ticks >= BRANCH_TURN_TICKS &&
                  g_control_ticks - corner_since >= LOWER_COMMIT_TICKS) ||
                 corner_center >= TURN_CENTER_CONFIRM ||
-                ((!road_curve || inner_side != corner) && inner_votes >= 6u && (physical_mask == 2u || physical_mask == 8u) &&
+                (!leaving_entry && (!road_curve || inner_side != corner) && inner_votes >= 6u && (physical_mask == 2u || physical_mask == 8u) &&
                  (g_control_ticks - corner_since) >=
                     (branch_lock ? LOWER_COMMIT_TICKS : 150u / CONTROL_PERIOD_MS) &&
                  (!branch_lock || (left_old_line && inner_side == corner)))) {  /* 所列条件同时成立时。 */
@@ -1970,7 +2114,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                     steer = -corner * (abs_i16(g_car.sensor.error) <= 100 ?
                                       CENTER_APPROACH_STEER : (on_loop ? PIVOT_TURN_SPEED : 92));  /* 按条件选择两个候选值之一，写入左右轮半差速。 */
                 }
-            } else if (g_control_ticks - corner_since < LOWER_ROLL_TICKS ||
+            } else if (leaving_entry || g_control_ticks - corner_since < LOWER_ROLL_TICKS ||
                        (route == LOWER_OUT && g_car.pace.valid_motion &&
                         split_left && g_car.odom.distance_mm - lower_entry_mm < 40u &&
                         g_control_ticks - corner_since < 1500u / CONTROL_PERIOD_MS)) {
@@ -1978,7 +2122,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                  * 分叉仍在车头时续用滚动转向，最长1.5秒，原有失线保护继续工作。 */
                 base = BASE_SPEED_ALIGN;  /* 设置左右轮平均速度目标，取值为BASE_SPEED_ALIGN。 */
                 direct_steer=1;  /* 将direct_steer置为1。 */
-                steer = -corner * LOWER_ENTRY_HALF_DIFF; /* 基速130时，内外轮目标80和180。 */
+                steer = -corner * (LOWER_ENTRY_HALF_DIFF + (leaving_entry && (physical_mask & 1u) ? 12 : 0));
             }
             /* 长时间全白可能已扫过黑线，在原有两秒时限内回扫一次。 */
             if (!physical_mask && turn_white_ticks >=
@@ -2090,7 +2234,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 !fork && !rejoining && !obstacle_nearby && base < CONNECTOR_CURVE_SPEED)  /* 所列条件同时成立时。 */
                 base = CONNECTOR_CURVE_SPEED;  /* 设置左右轮平均速度目标，取值为CONNECTOR_CURVE_SPEED。 */
             /* 圆弧即使短暂只亮中央也不能按长直线提速。 */
-            if (on_loop && base > BASE_SPEED_ALIGN) base = BASE_SPEED_ALIGN;  /* 所列条件同时成立时，设置左右轮平均速度目标，取值为BASE_SPEED_ALIGN。 */
+                if (on_loop && base > RING_CRUISE_SPEED) base = RING_CRUISE_SPEED;
             if (rejoining) {  /* 避障交接保护标志非零时。 */
                 connector_trim = 0;
                 if (base > BASE_SPEED_ALIGN) base = BASE_SPEED_ALIGN;  /* 左右轮平均速度目标超过BASE_SPEED_ALIGN时，设置左右轮平均速度目标，取值为BASE_SPEED_ALIGN。 */
@@ -2186,21 +2330,22 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                  !crossing && !leaving_loop && !rejoining && !obstacle_nearby &&
                  !hold_output && !missing && physical_mask && !fault;  /* 计算并保存小圈控速标志。 */
     if (rear_arc_hold && route == LOWER_OUT && !stop && !fault) {
-        /* 按轮距和半径维持基础左弧，保留轮速平滑和丢线超时。 */
-        base = BASE_SPEED_ALIGN;
-        steer = BASE_SPEED_ALIGN * AVOID_TRACK_MM / (2u * LOWER_RING_RADIUS_MM);
+            /* 从中间三路暂时看不清圆弧时保持原曲率。 */
+            base = RING_CRUISE_SPEED;
+            steer = base * AVOID_TRACK_MM / (2u * LOWER_RING_RADIUS_MM);
         direct_steer = 1;
         hold_output = gap_memory_valid = 0;
     } else if (route == LOWER_OUT && physical_mask &&
-        ((fork_phase == CLEAR_REAR_FORK && !(physical_mask & 3u)) ||
+        ((fork_phase == CLEAR_REAR_FORK && (!(physical_mask & 3u) || (physical_mask & 16u))) ||
          ((!single_line || physical_mask == 4u) &&
           (fork_phase == CLEAR_REAR_FORK || ring_noise_hold || (loop_exit_armed && !near_lower_tangent)))) &&
         !stop && !rejoining && !obstacle_nearby) {  /* 所列条件同时成立时。 */
         /* 有黑线但方向不明时，按圆弧给出最小轮差。全白交给原有的
          * 短时轮速记忆和丢线保护，不能把刚才的右纠偏强制改成左转。 */
-        int16_t arc_trim = BASE_SPEED_ALIGN * AVOID_TRACK_MM / (2u * LOWER_RING_RADIUS_MM);  /* 计算并保存arc_trim。 */
-        base = BASE_SPEED_ALIGN;  /* 设置左右轮平均速度目标，取值为BASE_SPEED_ALIGN。 */
-        if (!direct_steer || steer < arc_trim) steer = arc_trim;  /* 任一条件成立时，设置左右轮半差速，取值为arc_trim。 */
+            int16_t arc_trim = RING_CRUISE_SPEED * AVOID_TRACK_MM / (2u * LOWER_RING_RADIUS_MM);
+            base = RING_CRUISE_SPEED;
+        if ((physical_mask & 16u) && fork_phase == CLEAR_REAR_FORK) steer = arc_trim;
+        else if (!direct_steer || steer < arc_trim) steer = arc_trim;
         direct_steer = 1;  /* 将direct_steer置为1。 */
         hold_output = 0;
         /* 已允许找出口但仍是中央单线时，不要无故擦掉上一拍的跟弧记忆。
@@ -2251,6 +2396,15 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             break;  /* 退出本层循环或选择结构。 */
         }
 
+        /* 普通弯道盲转时，左右反向的平均轮令约为零，常规前进限速对它无效。
+         * 按轮距和标定系数把找线角速度限制在约 1 rad/s。两侧等比例缩放，
+         * 已看到内侧窄线时仍保留原来的滚动转弯。人工急停与避障不走这里。 */
+        if (road_curve && (corner || missing) && (route == UPPER_IN || route == RETURN_X) &&
+            g_car.pace.gain_milli && (left < 0 || right < 0)) {
+            int16_t scan_limit = (int16_t)(AVOID_TRACK_MM * 500u / g_car.pace.gain_milli);
+            if (scan_limit < ARC_INNER_MIN) scan_limit = ARC_INNER_MIN;
+            if (scan_limit < target) target = scan_limit;
+        }
         if (magnitude > target) {  /* magnitude超过本阶段目标值时。 */
             left = (int16_t)((int32_t)left * target / magnitude);  /* 计算并保存左侧轮速目标。 */
             right = (int16_t)((int32_t)right * target / magnitude);  /* 计算并保存右侧轮速目标。 */
@@ -2434,7 +2588,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     } else junction_slow_ticks = 0;  /* 前面分支未命中，清零或复位junction_slow_ticks。 */
     if (!stop && state == RUN_FINISH) output_left = output_right = base;  /* 所列条件同时成立时，计算并保存左轮输出指令。 */
     /* 出岛时中央已接线，消除轮速斜坡遗留的左右差速。 */
-    if (!stop && tangent_guard && output_right > output_left) {  /* 所列条件同时成立时。 */
+    if (!stop && tangent_guard && !exit_branch && output_right > output_left) {
         /* 即使目标差速已经清零，两个轮速斜坡也可能继续左转；
          * 在实际发送处消除旧左差速，同时保留本拍平均前进量。 */
         output_left = output_right = (output_left + output_right) / 2;  /* 计算并保存左轮输出指令。 */
@@ -2502,7 +2656,9 @@ publish_wheels:
             (route == LOWER_OUT && !loop_exit_armed && !(front_sample_now & 17u) &&
              (front_sample_now & 10u) != 10u)) &&
         (route == START_X || route == UPPER_IN || route == RETURN_X ||
-         (route == LOWER_OUT && fork_phase == WAIT_REAR_FORK && !ring_noise_hold)) &&
+         (route == LOWER_FIRST && !(physical_mask & 17u)) ||
+         (route == LOWER_OUT && !ring_noise_hold && (fork_phase == WAIT_REAR_FORK ||
+          (fork_phase == WAIT_FRONT_FORK && g_car.odom.distance_mm - rear_fork_mm < SENSOR_ROW_GAP_MM)))) &&
         (!corner || !branch_lock)) {
         pace_bend(&g_car.pace, physical_mask, route == LOWER_OUT, previous_left, previous_right,
                   &output_left, &output_right);  /* 先调整转弯半径，再统一换算两侧速度。 */
@@ -2590,6 +2746,13 @@ publish_wheels:
         }
 
         /* 第一处分叉前慢慢收速。前排不能清楚区分两个入口时，不靠加速闯过去。 */
+        /* 斜着靠近十字时，会依次经历半排见黑、全黑。即使路线已确定
+         * 需要直穿，也逐拍撤掉已有差速，避免内轮从反转直接跳回推进。
+         * 起步就全黑、避障、主动停车的命令不经过这段过渡。 */
+        if (g_car.pace.valid_motion && !rejoining && !obstacle_nearby && !approach_object &&
+            ((route == START_X && front_sample_now == 31u) ||
+             (route == LOWER_FIRST && (crossing || fork_preview))))
+            g_car.pace.steer_step = STEER_EDGE_STEP;
         if (route == LOWER_CLEAR || route == LOWER_IN ||
             (route == LOWER_OUT && g_control_ticks - lower_entry_tick < LOWER_COMMIT_TICKS))
             g_car.pace.road_limit = PACE_ENTRY_MM_S;
@@ -2613,7 +2776,7 @@ publish_wheels:
     }
     pace_drive(&g_car.pace, g_control_ticks, pace_mode, output_left, output_right);
     /* 真正出口的原始、滤波分叉依次出现时，先收回1/3、2/3左转量。
-     * 两轮合计不变。确认切点后仍由原来的 tangent_guard 立即直穿。 */
+     * 两轮合计不变。确认出口后改用出口的两排纠偏，避免残余差速产生突跳。 */
     if (route == LOWER_OUT && fork_preview && !obstacle_nearby && !approach_object &&
         !rejoining && !stop && !fault && g_car.pace.left > 0 && g_car.pace.right > g_car.pace.left) {
         int16_t release = (g_car.pace.right - g_car.pace.left) * fork_preview / 6;

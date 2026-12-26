@@ -1,6 +1,6 @@
-param([switch]$Full, [switch]$RequireMinute)
+param([switch]$Full, [switch]$RequireMinute, [int]$ExtraSeed = -1, [int]$ShortSeed = -1)
 # The normal low-speed suite checks smoothness and completion. Timing is still recorded.
-if ($RequireMinute) { $Full = $true }
+if ($RequireMinute -or $ExtraSeed -ge 0 -or $ShortSeed -ge 0) { $Full = $true }
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path $PSScriptRoot -Parent)
 try {
@@ -23,17 +23,26 @@ gcc @flags tests/track_replay.c @common -o Objects/route.exe
 if ($LASTEXITCODE) {throw 'Route build failed'}
 $cases=([regex]::Matches((Get-Content tests/track_replay.c -Raw),'strcmp\(argv\[1\],\s*"([\w-]+)"') | ForEach-Object {$_.Groups[1].Value} | Sort-Object -Unique) + @('video-early','return-test-7','return-test-28','return-test-14','return-test-5','return-test-20','both-wheel-distance')
 $cases = @($cases | Sort-Object -Unique)
-foreach ($case in $cases) { $o=.\Objects\route.exe $case 2>&1; if ($LASTEXITCODE) {throw "$case $o"} }
+foreach ($case in $cases) {
+    # Keep native assertion details and the failing scenario visible in Windows PowerShell.
+    & .\Objects\route.exe $case | Out-Null
+    if ($LASTEXITCODE) { throw "Route replay failed in $case (exit $LASTEXITCODE)" }
+}
 Write-Output "PASS OLED + servo + $($cases.Count) route cases"
 if ($Full) {
     gcc @flags tests/lap_replay.c @common -o Objects/lap.exe
     if ($LASTEXITCODE) { throw 'Lap simulation build failed' }
     gcc @flags tests/bend_replay.c @common -o Objects/bend.exe
     if ($LASTEXITCODE) { throw 'Bend simulation build failed' }
+    gcc @flags -O2 -flto tests/tangent_replay.c @common -o Objects/tangent.exe
+    if ($LASTEXITCODE) { throw 'Roundabout geometry build failed' }
     gcc @flags -O2 -flto -DREPLAY_SERVO tests/lap_replay.c @common -o Objects/servo_lap.exe
     if ($LASTEXITCODE) { throw 'Combined servo and encoder build failed' }
-    if ($RequireMinute) { python -X utf8 tests/speed_matrix.py --require-minute }
-    else { python -X utf8 tests/speed_matrix.py }
+    $matrixOptions = @()
+    if ($RequireMinute) { $matrixOptions += '--require-minute' }
+    if ($ExtraSeed -ge 0) { $matrixOptions += @('--extra-seed', $ExtraSeed) }
+    if ($ShortSeed -ge 0) { $matrixOptions += @('--short-seed', $ShortSeed) }
+    python -X utf8 tests/speed_matrix.py @matrixOptions
     if ($LASTEXITCODE) { throw 'Motion simulation failed. Inspect Objects/pace_results.csv' }
 }
 } finally { Pop-Location }

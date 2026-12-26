@@ -45,13 +45,41 @@ static void learn_speed(pace_t *p, uint32_t now, uint32_t fl, uint32_t fr)
     dr = wheel_delta(fr, p->learn_r);  /* 窗口内右轮走过的脉冲。 */
     p->learn_l = fl; p->learn_r = fr; p->learn_tick = now;  /* 无论样本是否采用，都从新帧开始下一段。 */
     if (dt > 400u || dl < 30u || dr < 30u || dl > 10000u || dr > 10000u ||
-        dl * 4u > dr * 5u || dr * 4u > dl * 5u) return;  /* 过短、跳变、两轮明显不同步都不能据此提速。 */
+        dl * 4u > dr * 5u || dr * 4u > dl * 5u) {
+        p->learning = 0u;  /* 单轮不动或跳变时，重新从稳定等待开始。 */
+        return;
+    }
 
     /* v = 两轮平均脉冲 × 轮周 ÷ 每圈脉冲 ÷ 秒数。
      * 再除以实际轮令，结果放大1000保存。仅在标定时执行64位除法。 */
     gain = (uint32_t)((uint64_t)(dl + dr) * WHEEL_CIRCUMFERENCE_MM_Q * 1000000u /
         (2ull * ENCODER_COUNTS_PER_WHEEL_REV * dt * p->learn_cmd));
-    if (gain < PACE_GAIN_MIN || gain > PACE_GAIN_MAX) return;  /* 超出可信范围，拒绝用异常低速放大轮令。 */
+    if (gain < PACE_GAIN_MIN || gain > PACE_GAIN_MAX ||
+        (p->gain_milli && ((p->forward_l && sign_l != p->forward_l) ||
+                           (p->forward_r && sign_r != p->forward_r)))) {
+        p->learning = 0u;
+        return;
+    }
+    /* 偶发大计数可能令 G 偏高，导致车速落到旧的标定门槛以下。只有连续三个
+     * 双轮同向、增益互相接近的完整窗口，才允许纠正明显偏高的 G。以此为证据，
+     * 每次最多下调四分之一，实际轮令仍受每拍加速限制。 */
+    if (gain * 4u < p->gain_milli * 3u) {
+        if (p->learning == 2u || gain * 10u < p->candidate_gain * 9u ||
+            gain * 9u > p->candidate_gain * 10u) {
+            p->candidate_gain = (uint16_t)gain;
+            p->learning = 3u;
+            return;
+        }
+        if (gain > p->candidate_gain) p->candidate_gain = (uint16_t)gain;
+        if (p->learning == 3u) {
+            p->learning = 4u;
+            return;
+        }
+        p->gain_milli = (uint16_t)((3u * p->gain_milli + 3u) / 4u);
+        p->learning = 2u;
+        return;
+    }
+    p->learning = 2u;
     p->forward_l = sign_l; p->forward_r = sign_r;  /* 只有双轮速度合理的直行才可辨识各侧的计数方向。 */
     if (!p->gain_milli) p->first_gain_ms = pace_elapsed_ms(p, now);  /* 只记录第一次，以后更新G不改这个时间。 */
     if (!p->gain_milli || gain > p->gain_milli)
@@ -151,9 +179,14 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         uint32_t radius = LOWER_RING_RADIUS_MM;
         if (SENSOR_ROW_GAP_MM < radius)
             radius -= SENSOR_ROW_GAP_MM * SENSOR_ROW_GAP_MM / (2u * radius);
-        speed = BASE_SPEED_ALIGN;
+        speed = RING_CRUISE_SPEED;
         wanted = (int16_t)((speed * AVOID_TRACK_MM + radius) / (2u * radius));
-        if (mask != 4u) wanted += sign * ((mask & 17u) ? 78 : (mask & 4u) ? 19 : 38);
+        /* 只有右二看见线时先收掉一半基础差速。若它看见的是后方直线，
+         * 车头仍保持弧度。确认进入出环分支后，由该分支单独控制。 */
+        if (mask == 8u)
+            wanted = (int16_t)((speed * AVOID_TRACK_MM + radius * 2u) / (4u * radius));
+        else if (mask != 4u)
+            wanted += sign * ((mask & 17u) ? 78 : (mask & 4u) ? 19 : 38) * speed / BASE_SPEED_ALIGN;
     } else if (mask == 4u) {
         wanted = 0;  /* 已居中，迅速消除旧差速。 */
     } else {
@@ -193,11 +226,16 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         else if (wanted < diff - step) diff -= step;
         else diff = wanted;
     }
+    /* 入环急转末段可能仍有一只轮在反转。此时双轮同向的限速斜坡还
+     * 没有接管。先让平均轮令从上一拍接续，再分别恢复内外轮。 */
+    if (ring && (diff >= speed || diff <= -speed) &&
+        speed > mean + (int16_t)PACE_STEP_COMMAND)
+        speed = mean + (int16_t)PACE_STEP_COMMAND;
     *left = speed - diff; *right = speed + diff;  /* 恢复轮令，外侧增加的量等于内侧减少的量。 */
 }
 
 /* 把速度上限换成轮令上限。只有车速确实过快才降低指令。
- * 例如 G=320、平均轮令228，估速只有73 mm/s。即使直道还有余量也不提速。 */
+ * 例如 G=320、平均轮令 285，估速约 91 mm/s。更快的底盘还要服从道路限速。 */
 static uint32_t forward_limit(const pace_t *p, uint32_t speed, uint8_t cm)
 {
     uint32_t limit = p->gain_milli ? PACE_MEAN_COMMAND : PACE_LEARN_COMMAND;
@@ -208,7 +246,7 @@ static uint32_t forward_limit(const pace_t *p, uint32_t speed, uint8_t cm)
         /* 未标定且临近分叉时保守按G=1000换算，避免套用快直道的轮令。 */
         limit = speed;
     }
-    if (cm && cm < PACE_APPROACH_CM) {
+    if (cm && cm < PACE_APPROACH_CM + 10u) {
         /* 慢车达不到上面的物理限速，仍要在22厘米前逐渐接近复核轮令110。 */
         uint32_t margin = cm > OBSTACLE_STOP_CM ? cm - OBSTACLE_STOP_CM : 0u;
         uint32_t near_limit = AVOID_CONFIRM_SPEED + margin * 9u;
@@ -281,7 +319,8 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
                 uint32_t last = prev > 0 ? (uint32_t)prev / 2u : 0u;
                 /* 以实发均值接续下个路段，避免一个探头变化就重新起步。
                  * 仅平滑上限自身的变化，原控制器主动减速和急停始终能直接执行。 */
-                if (!cm && mode != PACE_GAP && last > limit + PACE_STEP_COMMAND)
+                if (!cm && (mode != PACE_GAP || p->launch_gap) &&
+                    last > limit + PACE_STEP_COMMAND)
                     limit = last - PACE_STEP_COMMAND;
                 if (limit > last + PACE_STEP_COMMAND) limit = last + PACE_STEP_COMMAND;
                 if (p->launch_gap && last && limit > last) limit = last;  /* 漏线时只允许保持或收速。 */
@@ -313,8 +352,12 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
     if (mode == PACE_FOLLOW || mode == PACE_STRAIGHT || mode == PACE_GAP)
         smooth_steer(p, old_l, old_r, p->steer_step);  /* 标定和记录都使用最终轮令。 */
     p->steer_step = 0u;  /* 下一拍重新决定。急停、避障不能沿用普通循迹的余量。 */
-    p->steady = mode == PACE_STRAIGHT && p->left >= 145 && p->right >= 145 &&
-                magnitude(p->left - p->right) <= 35u;
+    /* 起步必须先达到标定轮令。已经标定后，平均轮令较低的匀速直道也可复核 G。 */
+    {
+        int16_t min_cmd = p->gain_milli ? (int16_t)(PACE_ROAD_MM_S * 1000u / PACE_GAIN_MAX) - 8 : 145;
+        p->steady = mode == PACE_STRAIGHT && p->left >= min_cmd && p->right >= min_cmd &&
+                    magnitude(p->left - p->right) <= 35u;
+    }
     if (p->launch_line && p->left > 0 && p->right > 0) {
         /* 未标定过下十字后平均轮令只有约104，永远达不到上面两侧各145的门槛。
          * 在接近当前限速值时开始等电机稳定，允许的8格偏差与 learn_speed 一致。

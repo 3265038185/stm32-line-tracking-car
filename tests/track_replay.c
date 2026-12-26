@@ -691,6 +691,39 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(avoid_step(&a,11,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS);  /* 校验模拟结果，不满足条件时报告失败。 */
         a.sweep_cycle_done=1;  /* 将a.sweep_cycle_done置为1。 */
         assert(avoid_step(&a,12,-1,1,&s,&l,&r) && a.state==AVOID_INWARD);  /* 校验模拟结果，不满足条件时报告失败。 */
+    } else if (!strcmp(argv[1], "side-scan-stale")) {
+        /* 已走半车长，等到新鲜的侧扫以前不能右转。 */
+        avoid_t a; sensor_t s={0}; int16_t l, r;
+        avoid_init(&a); a.state=AVOID_BYPASS;
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
+            AVOID_HALF_BODY_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
+        ++total_frame;
+        assert(avoid_step(&a,10,-1,1,&s,&l,&r) && !l && !r && a.await_side_scan);
+        a.sweep_cycle_done=1; a.sweep_cycle_min_cm=-1;
+        assert(avoid_step(&a,11,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_BYPASS);
+        a.sweep_cycle_done=1; a.sweep_cycle_min_cm=0;
+        assert(avoid_step(&a,12,-1,1,&s,&l,&r) && a.state==AVOID_INWARD);
+    } else if (!strcmp(argv[1], "side-echo-projection")) {
+        /* 角度与本次测距成对使用。直道附近的近回波延长车尾净空下限，
+         * 另一侧的回波和丢失的包都不能任意改变这个下限。 */
+        avoid_t a; sensor_t s={0}; int16_t l, r;
+        float first;
+        avoid_init(&a); a.state=AVOID_BYPASS; a.lateral_mm=AVOID_SIDE_MM;
+        a.side_deg=SERVO_SWEEP_LOW_DEG; a.side_cm=14;
+        assert(avoid_step(&a,1,-1,1,&s,&l,&r) && l>0 && r>0);
+        first=a.clear_at_mm;
+        /* 14 cm 向右 80°。前向 24.31 mm，边缘向左 102.13 mm，多留 17.13 mm。
+         * 加上探头前伸 5、半车长 105 和侧扫余量 25，预期为 176.44 mm。 */
+        assert(first>176.3f && first<176.6f);
+        a.side_cm=39;
+        assert(avoid_step(&a,2,-1,1,&s,&l,&r) && a.clear_at_mm==first);
+        a.side_cm=19; a.side_deg=SERVO_SWEEP_LOW_DEG+SERVO_SWEEP_STEP_DEG;
+        /* 19 cm 向右 50°。前向 122.13 mm，边缘向左 94.45 mm，合计 266.58 mm。 */
+        assert(avoid_step(&a,3,-1,1,&s,&l,&r) && a.clear_at_mm>first);
+        assert(a.clear_at_mm>266.4f && a.clear_at_mm<266.8f);
+        first=a.clear_at_mm;
+        a.side_cm=-1;
+        assert(avoid_step(&a,4,-1,1,&s,&l,&r) && a.clear_at_mm==first);
     } else if (!strcmp(argv[1], "half-body-bypass")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;  /* 声明a，计算并保存s，声明左、右。 */
         unsigned mm;  /* 声明本段轮程毫米数。 */
@@ -1013,6 +1046,49 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         s_encoder_total[AT8236_CH_FR]=0; ++total_frame;
         assert(avoid_step(&a,111,-1,1,&s,&l,&r) && a.signed_feedback==3);
         assert(a.coast_r_mm==0.0f && fabsf(a.heading_rad-1.0f)<0.001f);
+    } else if (!strcmp(argv[1], "s7-tilted") || !strcmp(argv[1], "s7-tilted-stale") ||
+               !strcmp(argv[1], "s7-tilted-no-side")) {
+        /* 相同的斜穿序列，必须同时满足右侧起始、临近原线和新鲜的姿态回包。
+         * 允许中途漏一帧。只启动回正，不在这里宣布已恢复普通循迹。 */
+        avoid_t a; sensor_t s={0}; int16_t l, r;
+        int fresh = strcmp(argv[1],"s7-tilted-stale") != 0;
+        int side = strcmp(argv[1],"s7-tilted-no-side") != 0;
+        unsigned j;
+        const uint8_t pattern[] = {24, 28, 12, 0, 6, 3};
+        avoid_init(&a); a.state=AVOID_BACK; a.heading_rad=-1.20f; a.lateral_mm=149.0f;
+        a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+        a.encoder_tick=a.progressed=a.entered=100; a.encoder_frame=total_frame;
+        a.pose_l=a.pose_r=1100;
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=1100;
+        for(j=side?0:1;j<sizeof pattern;j++) {
+            sensor_select(&s,pattern[j]);
+            if (j==5 && fresh) ++total_frame;
+            assert(avoid_step(&a,113+j,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+            assert(a.stripe_state==(j==5 && fresh && side));
+        }
+    } else if (!strcmp(argv[1], "s7-thin-sweep")) {
+        /* 前排在两个采样时刻依次读到右二加中央、中央加左二。开始记录
+         * 时轮程不足 80 mm 仍须观察，期间不能因为看到右侧就结束回线。 */
+        unsigned i, n;
+        for (i=0; i<5; ++i) {
+            uint8_t shape[5]={16u,24u,12u,6u,3u};
+            avoid_t a; sensor_t s={0}; int16_t l,r;
+            avoid_init(&a); a.state=AVOID_BACK;
+            a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+            a.heading_rad=-1.20f; a.lateral_mm=149.0f;
+            a.encoder_tick=a.progressed=a.entered=100; a.encoder_frame=total_frame;
+            mid_valid=mid_mask=0;
+            if (i==1) shape[2]=4u;    /* 缺少右二到中央的过渡。 */
+            if (i==2) shape[2]=17u;   /* 分离的两条线。 */
+            if (i==3) a.confirm_from_gap=1; /* 长断线不能凭一次扫线确认原道。 */
+            for (n=0; n<5; ++n) {
+                uint32_t pulses=(i==4 || n<2) ? 800u : 1100u;
+                s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=pulses;
+                sensor_select(&s,shape[n]);
+                assert(avoid_step(&a,101+n,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+                assert(!!a.stripe_state==(i==0 && n==4));
+            }
+        }
     } else if (!strcmp(argv[1], "s7-wide-sweep") || !strcmp(argv[1], "s7-parallel-sweep") ||
                !strcmp(argv[1], "s7-old-sweep") || !strcmp(argv[1], "s7-cross-sweep") ||
                !strcmp(argv[1], "s7-near-sweep") || !strcmp(argv[1], "s7-split-sweep")) {
@@ -1043,6 +1119,79 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         sensor_select(&s,1);
         assert(avoid_step(&a,103,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
         assert(a.stripe_state==(wide || near_lane));
+    } else if (!strcmp(argv[1], "gap-paired")) {
+        /* 低速越过一段短白缝，1.8 秒后仍在同一排距内。只给两排一致的窄线放行。
+         * 另测左右冲突、旧回包、穿过一排距、宽黑及已经偏出原车道。 */
+        unsigned i, n;
+        for (i=0; i<7; ++i) {
+            avoid_t a; sensor_t s={0}; int16_t l,r;
+            uint32_t counts=(i==4 ? 125u : 90u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+            avoid_init(&a); a.state=AVOID_GAP_APPROACH;
+            a.encoder_frame=total_frame;
+            a.encoder_tick=i==3 ? 180u : 200u;
+            a.progressed=a.ahead_tick=200u;
+            a.sign_l=a.sign_r=1; a.forward_l=a.forward_r=1;
+            a.lateral_mm=i==6 ? 50.0f : 0.0f;
+            s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=counts;
+            mid_mask=i==1 || i==2 ? 4u : 2u;
+            mid_valid=1; mid_error=mid_mask==4u ? 50 : -50;
+            sensor_select(&s,i==1 ? 8u : i==5 ? 31u : 2u);
+            for (n=1;n<=3;++n)
+                assert(avoid_step(&a,200u+n,30,1,&s,&l,&r) && a.state==AVOID_GAP_APPROACH);
+            if (i<2) {
+                assert(!avoid_step(&a,204u,30,1,&s,&l,&r));
+                assert(a.state==AVOID_NORMAL && a.handoff_guard);
+            } else {
+                assert(avoid_step(&a,204u,30,1,&s,&l,&r) && a.state==AVOID_GAP_APPROACH);
+            }
+        }
+    } else if (!strcmp(argv[1], "s7-verified")) {
+        /* 探头与轮程估计要一致。偏角略大时，完整的沿线行程才允许提早交接。 */
+        unsigned i;
+        for (i=0; i<6; ++i) {
+            avoid_t a; sensor_t s={0}; int16_t l,r;
+            avoid_init(&a); a.state=AVOID_BACK; a.stripe_state=a.verifying=1;
+            a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+            a.heading_rad=i==4 ? -0.25f : -0.19f;
+            a.lateral_mm=i==2 ? 9.0f : 22.5f;
+            a.encoder_tick=a.progressed=a.entered=a.line_seen_tick=100; a.encoder_frame=total_frame;
+            a.forward_counts=(i==1 ? 30u : 46u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+            a.confirm_from_gap=i==5; mid_valid=mid_mask=0;
+            sensor_select(&s,i==3 ? 8u : 4u);
+            if (i==0) assert(!avoid_step(&a,101,-1,1,&s,&l,&r) && a.completed==1 && a.handoff_guard);
+            else assert(avoid_step(&a,101,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+        }
+    } else if (!strcmp(argv[1], "s7-neighbor")) {
+        /* 验证接近原道时的短时记忆。只有中央再次到线才允许提前交接。 */
+        const uint8_t masks[] = {0u, 2u, 8u, 16u, 18u, 31u, 0u, 8u, 2u, 8u};
+        unsigned i;
+        for (i=0; i<sizeof(masks)/sizeof(masks[0]); i++) {
+            avoid_t a; sensor_t s={0}; int16_t l,r;
+            uint32_t saved=16u*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+            avoid_init(&a); a.state=AVOID_BACK; a.stripe_state=a.verifying=1;
+            a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+            a.heading_rad=-0.14f; a.lateral_mm=18.0f; a.forward_counts=saved;
+            a.encoder_tick=a.progressed=a.entered=a.line_seen_tick=100; a.encoder_frame=total_frame;
+            if (i==6) a.line_seen_tick=60; /* 连续空白 410 ms。 */
+            if (i==7) a.lateral_mm=AVOID_LANE_MM+1; /* 偏到了相邻车道。 */
+            if (i==8) a.encoder_tick=85; /* 160 ms，单次掉包仍保留记录，不能提前交接。 */
+            if (i==9) a.encoder_tick=78; /* 230 ms，已超过运动反馈有效期，清除候选。 */
+            sensor_select(&s,masks[i]);
+            assert(avoid_step(&a,101,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+            assert(!!a.verifying==(i<3 || i==8));
+            if (i==8) {
+                assert(a.forward_counts==saved);
+                sensor_select(&s,4);
+                assert(avoid_step(&a,102,-1,1,&s,&l,&r) && !a.completed);
+                a.encoder_tick=103; /* 新回包到达，里程证据还在才可以继续。 */
+                assert(!avoid_step(&a,103,-1,1,&s,&l,&r) && a.completed);
+            }
+            if (i<3) {
+                assert(a.forward_counts==saved);
+                sensor_select(&s,4);
+                assert(!avoid_step(&a,102,-1,1,&s,&l,&r) && a.completed==1);
+            }
+        }
     } else if (!strcmp(argv[1], "s7-early") || !strcmp(argv[1], "s7-gap") ||
                !strcmp(argv[1], "s7-right") || !strcmp(argv[1], "s7-late-frame")) {
         /* 前排中央、双轮前进量、方向与新鲜度要同时可信。中排始终没有信号。 */
@@ -1354,6 +1503,26 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             run(15, 6, 3); run(14, 6, 1); run(30, 6, 3); run(4, 6, 90);  /* 调用 run，调用 run，调用 run，调用 run。 */
         }
         assert(stage() == 1);  /* 校验模拟结果，不满足条件时报告失败。 */
+        if (!strcmp(argv[1],"video-fork-stale")) {
+            /* 同一处分叉被白缝分成两段时，重复的编码器读数不能让 R2 提前解锁。 */
+            total_frame++; run(4,6,8);
+            s_encoder_total[AT8236_CH_FL] += 50;
+            s_encoder_total[AT8236_CH_FR] += 50;
+            total_frame++; run(5,6,7);
+            assert(g_car.pace.valid_motion && stage()==2);
+            total_frame++; run(4,6,7); run(5,6,6);
+            assert(!g_car.pace.valid_motion && stage()==2);
+            /* 恢复实测行程后，正常的第二分叉仍然可以进入环岛。 */
+            for (i=0; i<14; ++i) {
+                unsigned dx = 10u * ENCODER_COUNTS_PER_WHEEL_REV / WHEEL_CIRCUMFERENCE_MM_Q;
+                s_encoder_total[AT8236_CH_FL] += dx;
+                s_encoder_total[AT8236_CH_FR] += dx;
+                total_frame++; run(4,6,10);
+            }
+            run(5,6,8);
+            assert(stage()==4 && !message);
+            return 0;
+        }
         if (!strcmp(argv[1],"video-fork-ramp")) {
             /* 第一处分叉前已限到155。左一和中央同时见线时，每拍只降一小步。
              * 未接编码器的回放也要平滑，仍由原来的多数投票决定什么时候进下一段。 */

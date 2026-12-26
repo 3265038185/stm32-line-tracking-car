@@ -8,6 +8,10 @@
 #define LAP_REPLAY
 #include "track_replay.c"
 
+/* 额外干扰只在 curve 几何回放时启用。一次漏报不会抹去真的编码器累计位移。 */
+static int disturb;
+static unsigned injected;
+static unsigned lost_echo, hidden_front, missed_frame;   /* 分开记录三类输入污染是否真正到达控制器。 */
 static double gain, lag, speed_l, speed_r, pulses_l, pulses_r;
 static int period, shift, trace;
 static unsigned start_at, query_at;
@@ -78,18 +82,29 @@ static void sample_encoders(double dl, double dr)
     if (g_control_ticks < query_at) return;
     query_at = g_control_ticks + ((finish_approach || g_car.track.phase == END_DRIVE) ? 2 : period);
 #endif
+    if ((disturb == 1 || disturb == 6) && g_car.avoid.state >= AVOID_LEFT && g_car.avoid.state <= AVOID_SEEK) {
+        static unsigned requests;
+        if (++requests % 13u == 0) {
+            missed_frame++;
+            injected++;
+            return;
+        }
+    }
     s_encoder_total[AT8236_CH_FL] = s_encoder_total[AT8236_CH_RL] = (int32_t)pulses_l;
     s_encoder_total[AT8236_CH_FR] = s_encoder_total[AT8236_CH_RR] = (int32_t)pulses_r;
     total_frame++;  /* 只在新回包到来时推进帧序号。 */
 }
 
+/* 障碍近端固定在 x=790。厚度沿 x 方向，左侧边界为 y=edge。 */
+static double depth = 20, edge = 100, sensor_bias, sonar_angle;
 static int echo_at(double ray)
 {
     int cm;
+    ray += sonar_angle;
     for (cm = 2; cm <= 100; cm++) {
         double px = x + 5*cos(angle) + cm*10*cos(ray);
         double py = y + 5*sin(angle) + cm*10*sin(ray);
-        if (fabs(px - 800) <= 10 && py >= -150 && py <= 100) return cm;
+        if (px >= 790 && px <= 790 + depth && py >= -150 && py <= edge) return (int)fmax(2, cm + sensor_bias);
     }
     return 0;  /* 无回波与没有新测量(-1)分开。 */
 }
@@ -100,15 +115,16 @@ static void obstacle_tick(double ds, double da, int *front, int *mid)
     double dx, dy;
     x += ds * cos(angle + da/2); y += ds * sin(angle + da/2);
     angle += da;
-    dx = fmax(0, fabs(x-800)-10); dy = fmax(0, fmax(y-100,-150-y));
+    dx = fmax(0, fabs(x-790-depth/2)-depth/2); dy = fmax(0, fmax(y-edge,-150-y));
     if (hypot(dx,dy) < closest) closest = hypot(dx,dy);
     {
         /* 同时投影到赛道的两轴和车身的两轴，避免圆形近似漏掉转弯时的车角。 */
-        double cx=x-800.0, cy=y+25.0, c=cos(angle), t=sin(angle);
-        double gap=fmax(fabs(cx)-10-105*fabs(c)-85*fabs(t),
-                        fabs(cy)-125-105*fabs(t)-85*fabs(c));
-        gap=fmax(gap,fabs(cx*c+cy*t)-105-10*fabs(c)-125*fabs(t));
-        gap=fmax(gap,fabs(-cx*t+cy*c)-85-10*fabs(t)-125*fabs(c));
+        double w = depth*0.5, v = (edge+150.0)*0.5;
+        double cx=x-790.0-w, cy=y+150.0-v, c=cos(angle), t=sin(angle);
+        double gap=fmax(fabs(cx)-w-105*fabs(c)-85*fabs(t),
+                        fabs(cy)-v-105*fabs(t)-85*fabs(c));
+        gap=fmax(gap,fabs(cx*c+cy*t)-105-w*fabs(c)-v*fabs(t));
+        gap=fmax(gap,fabs(-cx*t+cy*c)-85-w*fabs(t)-v*fabs(c));
         if (gap<box_gap) box_gap=gap;
     }
     if (curve && x>bend-SENSOR_ROW_GAP_MM) {
@@ -131,8 +147,19 @@ static void obstacle_tick(double ds, double da, int *front, int *mid)
         static int pending_cm;
         if (ready_at && g_control_ticks == ready_at) {
             next_echo = (int16_t)pending_cm;
-            measured_cm = (uint16_t)pending_cm;
             ready_at = 0;
+            /* 分别注入漏回波、远反射和未完成的样本。组合测试同时丢帧和遮挡。
+             * 三种干扰都在 S5 中注入，控制器只能读到干扰后的信号。 */
+            if (!lost_echo && g_car.avoid.state == AVOID_BYPASS &&
+                servo_get_angle() <= SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG &&
+                g_control_ticks - g_car.avoid.entered >= 24) {
+                if (disturb == 2 && next_echo > 0) { next_echo = 0; lost_echo++; injected++; }
+                if (disturb == 3 && servo_get_angle() > SERVO_SWEEP_LOW_DEG) {
+                    next_echo = 39; lost_echo++; injected++;
+                }
+                if (disturb == 4 || disturb == 6) { next_echo = -1; lost_echo++; injected++; }
+            }
+            if (next_echo >= 0) measured_cm = (uint16_t)next_echo;
         }
         if (g_control_ticks % 7u == (unsigned)shift) {
             double deg = (int)servo_get_angle() - (int)SERVO_FRONT_DEG;
@@ -191,6 +218,8 @@ int main(int argc, char **argv)
     unsigned tick;
     int in=0, out=0, avoiding=0, done=0, started=0;
     unsigned last_stage=0, last_avoid=0;
+    trace = argc > 1 && !strcmp(argv[argc-1], "trace");
+    if (trace) argc--;
     gain = argc>1 ? atof(argv[1]) : 0.34;
     period = argc>2 ? atoi(argv[2]) : 10;
     lag = argc>3 ? atof(argv[3]) : 0;
@@ -198,8 +227,18 @@ int main(int argc, char **argv)
     if (gain <= 0 || lag < 0 || period <= 0 || shift < 0) return 2;  /* 不允许无效测试参数。 */
     curve = argc>5 && !strcmp(argv[5],"curve");
     if (curve) {
-        if (argc<12) return 2;
-        bend=810.0+atof(argv[6]);  /* 由障碍物远端向前量到起弯点，单位mm。 */
+        if (argc != 12 && argc != 14 && argc != 18 && argc != 19) return 2;
+        /* 依次为障碍物厚度、左侧边缘、回波偏差和舵机指向误差。 */
+        if (argc >= 18) {
+            depth = atof(argv[14]); edge = atof(argv[15]); sensor_bias = atof(argv[16]);
+            sonar_angle = atof(argv[17]) * 3.14159265 / 180.0;
+            if (depth <= 0 || edge <= 0 || fabs(sensor_bias) > 50) return 2;
+        }
+        if (argc == 19) {
+            disturb = atoi(argv[18]);
+            if (disturb < 0 || disturb > 6) return 2;
+        }
+        bend = 790 + depth + atof(argv[6]);  /* 弯道距离从障碍物后表面起量。 */
         direction=atoi(argv[7]);  /* 左转取1，右转取-1。 */
         radius=atof(argv[8]);
         half_width=atof(argv[9]);
@@ -210,10 +249,10 @@ int main(int argc, char **argv)
             offset=atof(argv[13]);  /* 横向起始位置，正值在黑线左侧，单位mm。 */
             if (fabs(bias)>=1.0) return 2;
         }
-        if (bend<=810 || (direction!=1 && direction!=-1) || radius<=0 ||
+        if (bend <= 790 + depth || (direction!=1 && direction!=-1) || radius<=0 ||
             half_width<=0 || gap_drop<0) return 2;
     }
-    trace = curve ? (argc==13 || argc>14) : argc>5;
+
     skip_finish_frame = 1;  /* 本测试按实际回包时序更新，不让简化桩额外制造编码器帧。 */
 #ifdef REPLAY_SERVO
     if (shift >= 7) return 2;  /* 联合模式的最后一个参数改为超声波首发相位。 */
@@ -238,6 +277,13 @@ int main(int argc, char **argv)
                 if (direction*y>=radius+300.0 && x>bend-100) { done=1; break; }
                 if (x>bend+radius+200 || max_error>150.0 || (x>bend && direction*y< -80)) break;
                 if (gap_drop && tick%(unsigned)gap_drop==0) front=0;
+            /* 回线校验中故意漏掉至多五拍前排读数。 */
+            if ((disturb == 5 || disturb == 6) && g_car.avoid.state == AVOID_BACK &&
+                g_car.avoid.verifying && hidden_front < 5) {
+                front = 0;
+                hidden_front++;
+                injected++;
+            }
             } else if (x>=1400) {
                 if (g_car.avoid.completed!=1 || fabs(y)>25 || cos(angle)<0.95) break;
                 avoiding=0; done=1;
@@ -268,7 +314,7 @@ int main(int argc, char **argv)
             inward_x=x; pivot_started=1;  /* 记下开始右转的位置。 */
         }
         if (!resumed && g_car.avoid.completed && g_car.avoid.state==AVOID_NORMAL) {
-            resumed=1; center_resume=x-810.0;
+            resumed=1; center_resume=x-790.0-depth;
             front_resume=center_resume+SENSOR_ROW_GAP_MM*cos(angle);
             resume_y=y; resume_angle=angle;
         }
@@ -291,6 +337,8 @@ int main(int argc, char **argv)
         if (g_car.track.phase==END_STOPPED || g_car.avoid.state==AVOID_FAILED ||
             (status_title && !strcmp(status_title,"STOP")) || s>9400 || closest<85.0) break;
     }
+    if (disturb) printf("inj=%u ", injected);
+    if (disturb == 6) printf("lost=%u/%u/%u ", missed_frame, lost_echo, hidden_front);
     printf("pauses=%u white=%u span=%u ",rolling_pauses,white_ticks*CONTROL_PERIOD_MS,longest_white*CONTROL_PERIOD_MS);
     if (curve) {
         printf("x=%.1f S%d F%u Y%.1f H%.3f ",x,g_car.avoid.failed_stage,g_car.sensor.raw,
@@ -299,7 +347,8 @@ int main(int argc, char **argv)
                done,g_car.avoid.state,resumed,front_resume,resume_y,resume_angle,x-bend-radius,
                y,direction*sin(angle),max_error,box_gap,(g_control_ticks-start_at)*h,message?message:"-");
         /* 回线必须赶在前排压到弯道前。出弯300 mm后再验证位置和朝向。 */
-        return !done || rolling_pauses || !pivot_started || !resumed || front_resume>=bend-810.0 || box_gap<=0 ||
+        if (disturb == 6 && (!missed_frame || !lost_echo || !hidden_front)) return 1;
+        return !done || rolling_pauses || !pivot_started || !resumed || front_resume>=bend-790.0-depth || box_gap<=0 ||
                fabs(x-bend-radius)>25 || direction*sin(angle)<.95 || max_error>75;
     }
     printf("gain=%.3f period=%d lag=%.3f phase=%d time=%.2f s=%.1f max=%.1f clearance=%.1f R%u S%d n=%d y=%.1f yaw=%.2f %s",
@@ -308,7 +357,7 @@ int main(int argc, char **argv)
     for(tick=0;tick<10;tick++) printf(" %.2f",phase_ticks[tick]*h);
     /* front 以障碍物远端为零，return 为从开始右转到交接的纵向投影。 */
     printf(" box=%.1f front=%.1f return=%.1f y0=%.1f yaw0=%.3f peaks=%d,%d,%d,%d,%d",
-        box_gap,front_resume,center_resume+810.0-inward_x,resume_y,resume_angle,
+        box_gap,front_resume,center_resume+790.0+depth-inward_x,resume_y,resume_angle,
         zone_steps[0],zone_steps[1],zone_steps[2],zone_steps[3],zone_steps[4]);
     /* 从左到右依次为下环入口、下环出口、上方小圈入口和出口。 */
     printf(" steps=%d,%d,%d,%d",peak_steps[0],peak_steps[1],peak_steps[2],peak_steps[3]);

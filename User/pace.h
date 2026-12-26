@@ -24,7 +24,8 @@ typedef struct {
     uint16_t learn_cmd;           /* 采样期间的平均轮令参考值。 */
     int8_t forward_l, forward_r;   /* 各轮前进时累计计数可能增加也可能减少，由匀速窗口学习。 */
     int8_t vote_l, vote_r;        /* 两次直行回包符号一致才能确认正走方向，不要求已经算出轮速增益。 */
-    uint8_t learning;             /* 0 未采集，1 等待轮速稳定，2 测距中。 */
+    uint16_t candidate_gain;     /* 本轮较低的增益测量，用于比对三个连续窗口。 */
+    uint8_t learning;             /* 0 未采集，1 等稳定，2 测距中，3/4 为一次/两次低增益证据。 */
     uint8_t valid_motion;         /* 新帧中至少一个车轮有实际进展。 */
     uint8_t steady;               /* 上一拍有无足够稳定的直线证据。 */
     uint8_t launch_line;          /* 发车直道允许首次标定和等速起步取整补偿，不影响路线选择。 */
