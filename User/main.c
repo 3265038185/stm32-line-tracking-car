@@ -1488,16 +1488,14 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             uint8_t moving = g_car.pace.valid_motion;
             uint8_t separated = (groups & (groups - 1u)) != 0;
             uint8_t right_split = moving && separated && (physical_mask & 24u);
-            uint8_t right_edge = moving && (sampled_mask & 16u);
+            /* 后方直线很窄时，中央与右二可能先重叠，右一没有采到。 */
+            uint8_t rear_center = moving && fork_phase == WAIT_REAR_FORK && sampled_mask == 12u;
+            uint8_t right_edge = moving && ((sampled_mask & 16u) || rear_center);
             uint8_t right_pair = sampled_mask & 24u; /* 单独取右二、右一两位。 */
             uint32_t distance = g_car.odom.distance_mm - rear_fork_mm;
-            /* 若早先遇到的是干扰，真正的后方直线可能现在才扫到右一。
-             * 右侧单独来线要同时有转角和扫线证据，左右都有线时可二选一。
-             * 仅左二曾压线不能证明经过了后方交点，遇到干扰后它也会短暂见黑。 */
-            uint8_t confirmed = (sampled_mask & 3u) ?
-                (near_lower_tangent || rear_swept) :
-                (rear_swept && (near_lower_tangent ||
-                    (right_pair == 24u && distance >= SENSOR_ROW_GAP_MM)));
+            /* 后方直线也会与中央或左二同时见黑。扫过右侧只记录经过分叉，
+             * 不能代替绕圈进度。到切点附近后才把右侧信号当作出口证据。 */
+            uint8_t confirmed = near_lower_tangent && ((sampled_mask & 3u) || rear_swept);
             uint8_t rear_edge = right_edge && (fork_phase == WAIT_REAR_FORK || !confirmed);
             uint8_t split = split_left || right_split || rear_edge;
 
@@ -1543,7 +1541,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 /* 在有里程的情况下，还可能是两条胶带已经粘成一簇。要有额外
                  * 一排探头的前进量，才允许由正在向右展开的线代替分离的两簇。 */
                 uint8_t continuing = fork_phase == WAIT_FRONT_FORK && moving &&
-                    rear_swept && (near_lower_tangent || rear_swept == SWEEP_CLEAN) &&
+                    rear_swept && near_lower_tangent &&
                     (physical_mask & 24u) &&
                     distance >= SENSOR_ROW_GAP_MM;
                 uint8_t visible = (physical_mask & 3u) || right_split || rear_edge || continuing;
@@ -1554,7 +1552,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                         fork_clear_ticks = rear_arc_seen = 0;
                         rear_fork_mm = g_car.odom.distance_mm;
                         rear_shape = sampled_mask;
-                        rear_swept = SWEEP_NONE;
+                        rear_swept = rear_center ? SWEEP_MIXED : SWEEP_NONE;
                     } else {
                         exit_fork_seen = 1;
                         exit_branch = moving;

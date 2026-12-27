@@ -26,10 +26,13 @@ int main(int argc, char **argv)
     unsigned tick, last = 0, blanks = 0, missed = 0, previous = 0, max_step = 0;
     int phase, drop, noise = 0, done = 0;
     int pulse = 0, skip = 0, injected = 0, remaining = 0;
+    /* rear 模拟后方直线先擦过右一、再扫过右二，接着重新露出圆弧。
+     * 只改变前排光电位图，轮速、里程、切点位置均由原模型计算。 */
     int trace = argc > 1 && !strcmp(argv[argc-1], "trace");
+    int rear = argc > 1 + trace && !strcmp(argv[argc-1-trace], "rear");
     const char *prior_label = NULL;
 
-    argc -= trace;
+    argc -= trace + rear;
     if (argc != 9 && argc != 12 && argc != 14 && argc != 15) return 2;
     gain = atof(argv[1]); lag = atof(argv[2]); radius = atof(argv[3]);
     half_width = atof(argv[4]); height = atof(argv[5]); bias = atof(argv[6]);
@@ -97,6 +100,8 @@ int main(int argc, char **argv)
             f = (unsigned)noise;
             remaining--;
         } else if (!pulse && noise && yaw > start && yaw < start + width) f = (unsigned)noise;
+        if (rear && yaw > 4.90 && yaw < 5.10)
+            f = yaw < 4.98 ? 20u : yaw < 5.04 ? 28u : 12u;
         run(f, m, 1);
 
         /* 仅验收时读取阶段，记录进出点、最大偏离、最长空白和最大单轮跳变。 */
