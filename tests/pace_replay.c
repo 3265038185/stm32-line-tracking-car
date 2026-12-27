@@ -23,7 +23,7 @@ static void calibration(unsigned invert_left, unsigned invert_right)
             fr+=invert_right ? 0u-counts : counts;
         }
         pace_sample(&p,t,t/10+1,fl,fr);
-        pace_drive(&p,t,PACE_STRAIGHT,285,285);
+        pace_drive(&p,t,PACE_STRAIGHT,TRACK_REFERENCE_SPEED,TRACK_REFERENCE_SPEED);
         assert(p.left==p.right && p.left>0);
         assert(p.left<=(int)(p.gain_milli ? PACE_MEAN_COMMAND : PACE_LEARN_COMMAND));
         assert(p.left-previous<=(int)PACE_STEP_COMMAND && p.scale_q8<=256);
@@ -37,17 +37,17 @@ static void calibration(unsigned invert_left, unsigned invert_right)
     {
         pace_t stalled=p;
         pace_sample(&stalled,t,p.frame+1,fl,fr+120);
-        pace_drive(&stalled,t,PACE_STRAIGHT,285,285);
+        pace_drive(&stalled,t,PACE_STRAIGHT,TRACK_REFERENCE_SPEED,TRACK_REFERENCE_SPEED);
         assert(!stalled.valid_motion && stalled.left==previous);
     }
     for (;t<188;++t) {
         pace_sample(&p,t,p.frame,fl,fr);
-        pace_drive(&p,t,PACE_STRAIGHT,285,285);
+        pace_drive(&p,t,PACE_STRAIGHT,TRACK_REFERENCE_SPEED,TRACK_REFERENCE_SPEED);
         assert(p.left==previous && p.right==previous);
     }
     assert(!p.valid_motion && p.stale_events==1);
     pace_sample(&p,t,p.frame+1,fl+20000u,fr+20000u);
-    pace_drive(&p,t,PACE_STRAIGHT,285,285);
+    pace_drive(&p,t,PACE_STRAIGHT,TRACK_REFERENCE_SPEED,TRACK_REFERENCE_SPEED);
     assert(!p.valid_motion && p.left==previous);
     pace_drive(&p,++t,PACE_STANDARD,0,0);
     assert(!p.left && !p.right);

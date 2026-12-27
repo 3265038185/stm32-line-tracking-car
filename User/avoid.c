@@ -941,6 +941,14 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                             !(bits & (bits << 1) & (bits << 2)) &&
                             (!a->confirm_from_gap || fabsf(stripe) <= AVOID_GAP_LANE_MM);
             uint8_t aligned = front && s->error >= -50 && s->error <= 50;
+            /* 连续道路上，接弯后车头会偏离原直线。只对已锁定的原道窄线
+             * 放宽航向复核。断线、平行线、仅外侧见黑和旧反馈仍走严格路径。 */
+            uint8_t bend_lane = !a->confirm_from_gap && a->stripe_state && nearby &&
+                a->signed_feedback == 3u && now-a->encoder_tick <= PACE_STALE_MS/CONTROL_PERIOD_MS &&
+                (fabsf(stripe) <= AVOID_LANE_MM ||
+                 (a->rejoin == REJOIN_VERIFY && a->verifying && a->verified_mm > 0u)) &&
+                fabsf(a->heading_rad) <= 0.40f;
+            uint8_t verify = aligned && (in_return_lane(a) || bend_lane);
             uint8_t remembered = a->rejoin != REJOIN_FIND;  /* 计算并保存remembered。 */
             uint32_t unseen;  /* 声明unseen。 */
             if (front) {  /* 前排非零时。 */
@@ -952,13 +960,22 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
              * 最后才是按原航向寻找。宽黑和分簇不能建立新的线记忆。 */
             /* 仅已在原车道内连续验证中央窄线时，允许走完最后一段确认距离。
              * 空白、多线或超出车道立即恢复350mm限程。 */
-            if (mm>=350u && !(mm<350u+AVOID_VERIFY_MM && aligned && in_return_lane(a) &&
+            if (mm>=350u && !(mm<350u+AVOID_VERIFY_MM && verify &&
                 a->rejoin==REJOIN_VERIFY && a->verifying)) return fail(a,a->rejoin==REJOIN_FIND ? "NO LINE" :
                                         a->rejoin==REJOIN_ALIGN ? "ALIGN LOST" : "VERIFY LOST");
+            /* 前排在弯道胶带边缘会交替报中央和全白。已有可信窄线时，
+             * 最多桥接 100 ms。空白段不算验证里程，也不重新起步或原地甩头。 */
+            if (!bits && bend_lane && a->rejoin == REJOIN_VERIFY && a->verifying &&
+                unseen <= 100u / CONTROL_PERIOD_MS) {
+                a->verify_blank = 1u;
+                speed = 65;
+                turn = (int16_t)(STEER_SIGN * a->seen_error / 2);
+                break;
+            }
             if (front) {  /* 前排非零时。 */
                 a->seen_error=s->error;  /* 设置已检测标志误差，取值为偏差。 */
                 a->seen_heading=a->heading_rad;  /* 设置已检测标志航向，取值为相对原道的航向角。 */
-                a->rejoin=aligned && in_return_lane(a) ? REJOIN_VERIFY : REJOIN_ALIGN;  /* 按条件选择两个候选值之一，写入重新接线子状态。 */
+                a->rejoin=verify ? REJOIN_VERIFY : REJOIN_ALIGN;  /* 按条件选择两个候选值之一，写入重新接线子状态。 */
                 a->acquire_missing=0;  /* 清零或复位a->acquire_missing。 */
             } else if (!nearby || bits) a->rejoin=REJOIN_FIND;  /* 前面分支未命中，任一条件成立时，设置重新接线子状态，取值为REJOIN_FIND。 */
             else if (remembered) a->rejoin=REJOIN_ALIGN;  /* 前面分支未命中，remembered非零时，设置重新接线子状态，取值为REJOIN_ALIGN。 */
@@ -967,12 +984,16 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 a->verifying = 0;
                 a->forward_counts = 0;
             }
+            /* 只计算双轮一起向前的距离。已锁线时走过 15 mm 就交接，
+             * 不必继续沿旧航向走到弯心。其余情况保留原有 45 mm 校验。 */
             if (a->rejoin == REJOIN_VERIFY &&
-                original_line(a, s, a->forward_counts * WHEEL_CIRCUMFERENCE_MM_Q /
-                              ENCODER_COUNTS_PER_WHEEL_REV)) {
+                (original_line(a, s, a->forward_counts * WHEEL_CIRCUMFERENCE_MM_Q /
+                               ENCODER_COUNTS_PER_WHEEL_REV) ||
+                 (bend_lane && a->verified_mm >= AVOID_VERIFY_MM / 3u))) {
                     a->completed++;  /* a->completed加一。 */
                     enter(a,AVOID_NORMAL,now);  /* 切换避障阶段，同时重置该段计时和里程基准。 */
                     a->handoff_tick=now; a->handoff_guard=1;  /* 设置交接时刻，取值为当前控制拍，将交还循迹保护期置为1。 */
+                    if (bend_lane) return 0;  /* 接弯当拍直接由循迹计算差速。 */
                     /* 已沿原线确认过一段行程，带着向前轮速交接给循迹，
                      * 避免先停车再从零爬升，窄线处容易卡住。 */
                     *left = *right = ARC_INNER_MIN;  /* 计算并保存左侧轮速目标。 */
@@ -981,7 +1002,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             /* 见线后主动按实际黑线纠偏，不再按入段编码器航向直走。 */
             if (front) {  /* 前排非零时。 */
                 turn=STEER_SIGN * s->error * 3 / 4;  /* 计算并保存避障半差速。 */
-                speed=65;  /* 设置前进速度目标，取值为65。 */
+                speed=verify ? AVOID_RETURN_EXTRA_SPEED : 65;  /* 已对准时提高确认段速度。 */
                 if (s->error<=-100 || s->error>=100) {  /* 任一条件成立时。 */
                     speed=0;  /* 清零或复位前进速度目标。 */
                     turn=s->error<0 ? AVOID_PIVOT_SPEED : -AVOID_PIVOT_SPEED;  /* 设置避障半差速，取值为按条件选择两个候选值之一。 */

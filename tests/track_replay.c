@@ -387,7 +387,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         /* 用最终串口帧检查左右短偏。运动数据有效时，轻微偏航不能把匀速变成急转。 */
         int side, peak[2]={0};
         g_car.pace.gain_milli=320;
-        run(4,6,40);
+        run(4,6,60);  /* 让加速斜坡走到新的巡航上限，再注入短偏。 */
         for (side=0;side<2;++side) {
             int previous=wheel[1]-wheel[0], sign=side ? -1 : 1;
             for (i=0;i<20;++i) {
@@ -655,6 +655,24 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         s_encoder_total[AT8236_CH_FR]+=320;  /* s_encoder_total[AT8236_CH_FR]累加右侧增量。 */
         ++total_frame;  /* 有效累计帧计数加一。 */
         assert(avoid_step(&a,102,-1,1,&s,&l,&r) && a.state==AVOID_NORMAL);  /* 校验模拟结果，不满足条件时报告失败。 */
+    } else if (!strcmp(argv[1], "seek-bend")) {
+        /* 回线时相对旧直线已转过约 16 度，前排居中，车心仍在原道附近。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_SEEK; a.encoder_tick=a.entered=100;
+        a.heading_rad=-0.28f; a.lateral_mm=24; a.stripe_state=1;
+        a.signed_feedback=3; a.sign_l=a.sign_r=a.forward_l=a.forward_r=1;
+        a.encoder_frame=total_frame; sensor_select(&s,4);
+        assert(avoid_step(&a,100,-1,1,&s,&l,&r) && a.rejoin==REJOIN_VERIFY);
+        assert(l>0 && r>0 && !a.completed);
+        sensor_select(&s,0);
+        assert(avoid_step(&a,104,-1,1,&s,&l,&r) && l>0 && r>0 && a.verify_blank);
+        sensor_select(&s,4);
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=100;
+        ++total_frame;
+        assert(avoid_step(&a,110,-1,1,&s,&l,&r) && !a.verified_mm && !a.completed);
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=300;
+        ++total_frame;
+        assert(!avoid_step(&a,120,-1,1,&s,&l,&r) && a.completed && a.state==AVOID_NORMAL);
     } else if (!strcmp(argv[1], "rejoin-steering")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l,r; unsigned t;  /* 声明a，计算并保存s，声明左、右，声明t。 */
         avoid_init(&a);a.state=AVOID_SEEK;a.encoder_frame=total_frame;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为接线复核，设置累计编码器帧序号，取值为有效累计帧计数。 */
