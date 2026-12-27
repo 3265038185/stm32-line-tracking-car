@@ -826,8 +826,6 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         servo_radar_step(g_control_ticks, echo, radar_allow);  /* 控制舵机 servo_radar_step。 */
     }
     /* 绕障扫掠：从标定的正前角向右分步扫描，整趟结果交给避障。 */
-    /* 步进函数收到本次回波后可能立刻转到下一角度。先保存发回波那一侧的角度。 */
-    uint8_t measured_deg = servo_get_angle();
     int16_t sweep_side = servo_sweep_step(g_control_ticks, echo);
     {
         int16_t sweep_min;  /* 声明扫掠最小。 */
@@ -852,7 +850,6 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             (servo_sweep_active() || servo_side_ready()))  /* 所列条件同时成立时。 */
         {
             g_car.avoid.side_cm = side_echo;
-            g_car.avoid.side_deg = measured_deg;
         }
         if (servo_busy || !servo_at_front()) echo = -1;  /* 任一条件成立时，计算并保存前方回波距离。 */
 #if USE_BLUETOOTH  /* 编译时选择对应实现。 */
@@ -899,6 +896,11 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     /* 最后十字后提前提高编码器查询频率。只在完整累计帧到达时更新时间。 */
     finish_approach = route == FINISH_BLOCK && !fault && g_car.track.phase == END_WAIT;  /* 计算并保存终点接近。 */
     if (frame_seen != at8236_encoder_frame()) {  /* 求出判断式，非零才执行分支。 */
+        /* pace_sample 已取到同一帧的左右编码器值。只在新帧到达时统计，
+         * 避障、跨路口、最后驶入终点块都在此处，停车锁定后不再累计。 */
+        odom_trip_sample(&g_car.odom, g_car.pace.prev_l, g_car.pace.prev_r,
+                         g_car.pace.forward_l, g_car.pace.forward_r, g_car.pace.started,
+                         (uint8_t)((int32_t)g_car.pace.left * g_car.pace.right < 0));
         frame_seen = at8236_encoder_frame();  /* 读取有效反馈帧序号，写入帧已检测标志。 */
         frame_tick = g_control_ticks;  /* 设置帧时刻，取值为累计控制拍数。 */
     }
@@ -1031,7 +1033,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         g_car.track.state = reached ? RUN_FINISH : RUN_IDLE;  /* 设置运行阶段，取值为按条件选择两个候选值之一。 */
         if (reached) {  /* 到达目标距离标志非零时。 */
             g_car.track.finish_time_ms = pace_elapsed_ms(&g_car.pace, g_control_ticks);  /* 首条非零轮令到终点停车命令，包含避障等待。 */
-            g_car.track.finish_dist_mm = g_car.odom.distance_mm;  /* 设置g_car.track.finish_dist_mm，取值为距离毫米。 */
+            g_car.track.finish_dist_mm = odom_trip_mm(&g_car.odom);  /* 只在正常到位时锁存本趟中心行程。 */
         }
         send_telemetry_if_due(0,0,0,0,0,sampled_mask,route,1);  /* 按周期记录轨迹并发送遥测。 */
         signal_led_on();  /* 点亮低电平有效的指示灯。 */

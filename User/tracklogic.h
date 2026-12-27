@@ -10,7 +10,7 @@ typedef enum { END_WAIT, END_DRIVE, END_STOPPED } finish_phase_t;  /* 为一组�
 typedef struct {  /* 为一组相关字段或取值定义类型。 */
     run_state_t state;  /* 声明运行阶段。 */
     finish_phase_t phase;  /* 声明停车阶段。 */
-    uint32_t finish_time_ms, finish_dist_mm;  /* 声明终点时间毫秒、finish_dist_mm。 */
+    uint32_t finish_time_ms, finish_dist_mm;  /* 正常停车时锁定的本趟耗时和车身中心路程，单位为 ms 和 mm。 */
 } track_t;
 
 void track_init(track_t *t);  /* 接口用途：清除上一次运行记录。 */

@@ -46,7 +46,6 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
      * last_seen_mm 记录上次前排见线的位置，verified_mm 和 paired_mm 分别累计前排、前中两排共同确认的行程。 */
     uint32_t pose_l, pose_r, last_seen_mm, verified_mm, paired_mm;  /* 声明pose_l、pose_r、上次已检测标志毫米、持续跟线确认距离、paired_mm。 */
     float coast_r_mm;  /* S4由前进换到右转时，右轮还在正转的待核实距离。 */
-    float clear_at_mm;  /* 距离右转安全位置还需沿原道前进的距离，单位毫米。 */
     float lateral_mm, heading_rad; /* 以入段直线为零，向左为正；只在避障期间积分 */
     /* 编码器行程先取绝对值，sign_l/r 用上一拍轮令的方向补回正负号。
      * 这样左、右轮反转时也能估计朝向。 */
@@ -75,12 +74,11 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     uint32_t sweep_line_tick;  /* S7先见右侧窄线的时刻，与舵机侧扫相互独立。 */
     uint8_t sweep_line_phase;  /* 0未开始，1右侧先见线，3中央与右二，2已扫过中央待左侧复核。 */
     uint8_t stripe_state; /* 0未见，1正经过，2单条窄线，3宽区或多条 */
-    /* 绕障右侧距离：主程序在平行为障段写入，-1=本拍无新结果。 */
-    uint16_t drive_gain; /* 直行标定得到的速度系数，用于估算滚动转弯能替代多少直行。 */
+    uint16_t drive_gain; /* 直行标定系数 G，用于接线轮速补偿。 */
+    uint8_t bypass_reached; /* 达到直行目标后保持停轮，防止等扫描时重新起步。 */
     uint8_t clear_scans; /* S5 连续完整右扫净空次数，最多两次。 */
     int16_t side_cm;             /* 本次侧向测距值，-1 表示当前没有新的测量。 */
-    uint8_t side_deg;            /* 测量对应的舵机角度。必须与 side_cm 配对使用。 */
-    /* 侧向扫程结果：-1尚无结果，0无法确认，正值为距离（厘米）。 */
+    /* 侧向扫程结果：-1 为无效，0 为已测但无回波，正值为距离（厘米）。 */
     uint8_t sweep_cycle_done;  /* 声明sweep_cycle_done。 */
     int16_t sweep_cycle_min_cm;  /* 声明sweep_cycle_min_cm。 */
 } avoid_t;

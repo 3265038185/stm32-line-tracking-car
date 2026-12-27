@@ -13,6 +13,7 @@
  * 显示是控制状态的观察窗口。遇到停车先记录完整阶段和原因，例如 S7 NO ENC；屏上同为 STOP，可能分别来自终点、循迹急转或避障。查调用者比在字模表里搜索原因更有效。
  */
 #include <string.h>  /* 引入string.h中的接口与类型。 */
+#include "odometry.h" /* ODOM_TRIP_UNKNOWN 说明本次不能可靠计算总路程。 */
 #include "oled.h"  /* 引入oled.h中的接口与类型。 */
 #include "car_config.h"  /* 引入car_config.h中的接口与类型。 */
 
@@ -284,22 +285,34 @@ void oled_show_status(const char *line1, const char *line2)  /* 接口用途：�
 }
 
 /* 发车到停车的时间保留百分之一秒，精度对应10 ms控制拍。
- * D 是原里程计记录的前左轮累计轮程，转向时与赛道中心线长度有所不同。 */
+ * TOTAL 表示双轮编码器估算的车身中心总路程，以米为单位。 */
 void oled_show_result(uint32_t elapsed_ms, uint32_t distance_mm, uint16_t gain_milli)
 {
     char line[22], *p;  /* 屏幕一行有21个字符，末尾再留一个字符串结束符。 */
     if (!s_oled_ready) return;  /* OLED 故障不影响锁定停车。 */
+    /* 将停车结果和总路程放在最前两行，四行全部重写，覆盖之前的调试文字。 */
+    set_line(0, "STOP END");
+    if (distance_mm == ODOM_TRIP_UNKNOWN) {
+        set_line(1, "TOTAL=--.---m");  /* 无可信数据时不用零米冒充实测值。 */
+    } else {
+        memcpy(line, "TOTAL=", 6u);
+        p = append_num(line + 6, distance_mm / 1000u);  /* 毫米的整数千位是米数。 */
+        *p++ = '.';
+        *p++ = (char)('0' + distance_mm / 100u % 10u);
+        *p++ = (char)('0' + distance_mm / 10u % 10u);
+        *p++ = (char)('0' + distance_mm % 10u);
+        *p++ = 'm';
+        *p = 0;
+        set_line(1, line);            /* 例如 9015 mm 显示 TOTAL=9.015m。 */
+    }
     p = line; *p++ = 'T'; *p++ = '=';  /* T 表示本趟总时间。 */
     p = append_num(p, elapsed_ms / 1000u);  /* 整秒数，超过一分钟也直接显示秒。 */
     *p++ = '.';  /* 不使用浮点格式化，避免引入额外库。 */
     *p++ = (char)('0' + elapsed_ms / 100u % 10u);  /* 十分位。 */
     *p++ = (char)('0' + elapsed_ms / 10u % 10u);  /* 百分位。 */
     *p++ = 's'; *p = 0; set_line(2, line);  /* 第三行示例 T=58.07s。 */
-    p = line; *p++ = 'D'; *p++ = '=';  /* D 表示轮缘走过的毫米数。 */
-    p = append_num(p, distance_mm);
-    *p++ = 'm'; *p++ = 'm';  /* D 以毫米计，含转向时前左轮的行程。 */
-    *p++ = ' '; *p++ = 'G'; *p++ = '=';  /* G=0 表示没有得到有效标定，程序沿用原速度。 */
-    p = append_num(p, gain_milli > 9999u ? 9999u : gain_milli);  /* 预留四位，最大行长21。 */
+    p = line; *p++ = 'G'; *p++ = '=';  /* 保留速度标定值，0 表示本趟未标定。 */
+    p = append_num(p, gain_milli);
     *p = 0; set_line(3, line);
 }
 

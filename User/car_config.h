@@ -293,7 +293,7 @@
 #define AVOID_LEG_MIN_RAD     1.04720f /* 60度：回切时确保有足够朝向原道的分量 */
 #define AVOID_RETURN_EXTRA_RAD 0.069813f /* 仅回切增加4度 */
 #define AVOID_LEG_MAX_RAD     1.36136f /* 78度：近距离起绕时的最大斜行角 */
-#define AVOID_OFFSET_MM        13u  /* 左转后纯直行约1.3厘米，随后边滚动边回正 */
+#define AVOID_OFFSET_MM        13u  /* 左转后起步约 13 mm，S4 继续走完斜边后再原地回正 */
 #define AVOID_SIDE_MM         240u  /* 线到障碍左缘100 + 半车宽85 + 55mm余量，给侧向扫掠留空间 */
 #define AVOID_APPROACH_GRACE_MS 500u /* 中央接线前额外允许的低速斜行时间 */
 #define AVOID_RETURN_EXTRA_MS (200u + AVOID_APPROACH_GRACE_MS)  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_MS。 */
@@ -309,12 +309,10 @@
 #define AVOID_OBJECT_MM        20u  /* 用户估测：沿行驶方向约20mm；横向宽约300mm */
 #define AVOID_SONAR_AHEAD_MM    5u  /* 用户估测：探头正面位于车身中心前约5mm */
 #define AVOID_HALF_BODY_MM    105u  /* 按原车尾余量估算的半车长，可按实测调整 */
-/* 平行行程足够后重新侧扫。仍有近障就继续让行，受最大旁通行程限制。 */
-#define AVOID_SIDE_PRESENT_CM  40u   /* 侧区有效回波 <=40cm 视为障碍仍在附近 */
-#define AVOID_RETURN_MARGIN_MM 135u   /* 估计障碍远边加车身半对角线，用于首次侧扫漏波时的车尾余量。 */
-#define AVOID_BYPASS_HARD_EXTRA_MM (150u + SENSOR_ROW_GAP_MM) /* 侧扫可延长行程，S5 总计最多 375 mm。 */
-#define AVOID_SWEEP_MARGIN_MM   24u   /* 侧扫估算出障碍边界后，为车尾与测距误差多留的距离。 */
-/* 避障扫掠的角度范围、步长和每步停稳/测距时间。 */
+/* S5 单独从回正后计量。侧扫只决定是否放行，不能自动加长直行。 */
+#define AVOID_BYPASS_MM       120u   /* 本车实测旁通直行目标，单位 mm。 */
+#define AVOID_SIDE_PRESENT_CM  40u   /* 侧区有效回波 <=40cm 视为障碍仍在附近。 */
+
 #define SERVO_SWEEP_HIGH_DEG   SERVO_FRONT_DEG  /* 定义编译期常量或宏 SERVO_SWEEP_HIGH_DEG。 */
 #define SERVO_SWEEP_LOW_DEG    SERVO_AVOID_LOOK_DEG   /* 从正前向右扫80° */
 #define SERVO_SWEEP_STEP_DEG   30u  /* 定义编译期常量或宏 SERVO_SWEEP_STEP_DEG。 */

@@ -1,5 +1,5 @@
 /* 四个普通橡胶轮：向左平移一条车宽需要先转向，再向前走。
- * 分段重取编码器起点。确认双轮方向后，回正与右转带前进量，缩短平行直行。 */
+ * 分段重取编码器起点。回正和右转采用原地差速，直行单独执行。 */
 /* 初学者导读
  * 进入一个阶段时，enter 建立新的计时和编码器参考点。跟踪故障应从 failed_stage 开始，再看本阶段的回波、左右轮增量与前排位图。左转角按两轮行程差估算；舵机角度只说明探头指向。
  */
@@ -61,6 +61,7 @@ static void enter(avoid_t *a, avoid_state_t next, uint32_t now)  /* 接口用途
     a->limit_check=a->limit_center_ticks=0;  /* 计算并保存上限复核标志。 */
     a->jump_frames = 0;  /* 清零或复位a->jump_frames。 */
     a->watched = 0;  /* 清零或复位a->watched。 */
+    a->bypass_reached = 0;  /* 每次旁通独立计量。 */
     a->bypass_braked = 0;  /* 清零或复位a->bypass_braked。 */
     a->return_near = 0;  /* 清零或复位回线近障。 */
     a->centered = 0;  /* 清零或复位居中确认。 */
@@ -142,40 +143,9 @@ static void update_pose(avoid_t *a, uint32_t l, uint32_t r)  /* 接口用途：�
     }
     angle = (dr - dl) / AVOID_TRACK_MM;  /* 计算并保存角度。 */
     a->lateral_mm += (dl + dr) * 0.5f * sinf(a->heading_rad + angle * 0.5f);  /* 相对原道的横向距离累加右侧增量。 */
-    if (a->state == AVOID_OFFSET || a->state == AVOID_PARALLEL) {
-        /* 斜着走时，只有沿原道的分量让后轮越过障碍。原地转向不计作前进。 */
-        a->clear_at_mm -= (dl + dr) * 0.5f * cosf(a->heading_rad + angle * 0.5f);
-    }
     a->heading_rad += angle;  /* 相对原道的航向角累加右侧增量。 */
     a->pose_l = l;  /* 设置a->pose_l，取值为左。 */
     a->pose_r = r;  /* 设置a->pose_r，取值为右。 */
-}
-
-/* 只按正前第一次测距，会把所有障碍都当作同样薄的板。
- * 将右侧回波投影到原路前进方向。若扫到更靠前的表面，右转点也要向前移动。
- * 没有新回波时保留原有下限，不能因测距漏一拍就把车尾送进障碍物。 */
-static void update_clearance(avoid_t *a, uint32_t mm)
-{
-    float angle, reach, side, goal;
-    const float near_edge = AVOID_SIDE_MM * 0.5f - AVOID_LANE_MM; /* 侧向计划的一半减去车道容差。 */
-    if (a->side_cm <= 0 || a->side_cm > (int16_t)AVOID_SIDE_PRESENT_CM ||
-        a->side_deg < SERVO_SWEEP_LOW_DEG ||
-        a->side_deg > SERVO_SWEEP_LOW_DEG + SERVO_SWEEP_STEP_DEG) return;
-
-    angle = a->heading_rad + ((int)a->side_deg - (int)SERVO_FRONT_DEG) * 0.017453293f;
-    reach = a->side_cm * 10.0f;
-    side = a->lateral_mm + reach * sinf(angle);
-    /* 从原道左侧看向障碍，投影落在原道另一侧很远的目标更可能是背景。 */
-    if (side < -(float)AVOID_LANE_MM || side > AVOID_SIDE_MM * 0.5f + AVOID_LANE_MM) return;
-    goal = mm + AVOID_SONAR_AHEAD_MM + reach * cosf(angle) + AVOID_HALF_BODY_MM + AVOID_SWEEP_MARGIN_MM;
-    /* 斜向回切时车尾会向障碍扫过。若边缘比预计更靠左，根据侵入宽度
-     * 额外前移，最多再留出一个横向容差。只对实测边缘增距。 */
-    if (side > near_edge)
-        goal += fminf(AVOID_LANE_MM, side - near_edge);
-    /* 超出这次绕行最大行程的远回波不能作为车尾净空目标。它仍会进入整趟
-     * 扫描的近障统计，持续挡路时停在上限以内，不因单个异常点判失败。 */
-    if (goal <= AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM &&
-        goal > a->clear_at_mm) a->clear_at_mm = goal;
 }
 
 /* 光电探头只能看到黑白。先用里程限制可接受的位置与朝向，再用沿线
@@ -323,17 +293,13 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                      now - a->gap_started < 200u / CONTROL_PERIOD_MS)))
                     a->confirm_from_gap = 0u;  /* 复核成功后才改变回线方式，保留测距复核超时保护。 */
             }
-            /* 让平行直行段的中点对准障碍中心。起绕越远，斜边就越向前，
-             * 避免走完半车长后仍在障碍后方就开始回切。回切时还会叠加少量右转补偿。 */
+            /* 正前测距参与选取左绕角度，S5 回正后的直行距离独立设定。 */
             float advance=echo*10.0f+AVOID_SONAR_AHEAD_MM+AVOID_OBJECT_MM*0.5f  /* 计算并保存advance。 */
                           -AVOID_HALF_BODY_MM*0.25f;  /* 按半车长的四分之一留出接近距离，近障时增大左绕角。 */
             /* 角度相对起绕前的原道方向。左转和右转共用这个值，
              * 避免远距离测距让斜边过于平缓；实际转够仍由编码器判断。 */
             a->leg_angle=fmaxf(AVOID_OUT_MIN_RAD,
                                fminf(AVOID_LEG_MAX_RAD,atan2f(AVOID_SIDE_MM,advance)));  /* 计算并保存绕障斜行角度。 */
-            /* 用第二个近障回波估计障碍远边。额外留出车身回切所需的前向距离。
-             * S3、S4 从这个目标里扣除实际前进分量，S5 再检查侧扫是否真的放行。 */
-            a->clear_at_mm = echo * 10.0f + AVOID_SONAR_AHEAD_MM + AVOID_OBJECT_MM + AVOID_RETURN_MARGIN_MM;
             enter(a, AVOID_LEFT, now);  /* 转入AVOID_LEFT，同时重置该段计时和里程基准。 */
         } else if (echo > (int16_t)(OBSTACLE_STOP_CM + 5u) ||
                    now - a->entered > 350u / CONTROL_PERIOD_MS) {  /* 前面分支未命中，任一条件成立时。 */
@@ -630,29 +596,12 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         goal = AVOID_OFFSET_MM;  /* 设置目标行程，取值为AVOID_OFFSET_MM。 */
         speed = AVOID_SPEED;  /* 设置前进速度目标，取值为AVOID_SPEED。 */
         break;  /* 退出本层循环或选择结构。 */
-    /* 此时车头又与原线平行。
-     * 预计收速点参考测得的前方空隙、探头相对底盘的位置、预估的障碍长度和车尾余量。 */
-    case AVOID_BYPASS:  /* 处理旁通。 */
+    case AVOID_BYPASS:  /* S5。回正后双轮单独计程，斜行和转向不抵扣。 */
     {
-        uint32_t base_goal=AVOID_HALF_BODY_MM;  /* 设置base_goal，取值为AVOID_HALF_BODY_MM。 */
-        update_clearance(a, mm);
-        /* 车身至少前进半个车长，并越过历史所有已确认的障碍边缘。 */
-        /* 侧扫未见过障碍边缘时，不能把接近前的两次空扫当成越障完成。 */
-        if (a->clear_at_mm > (float)(AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM))
-            return fail(a, "SIDE LIMIT");
-        if (a->clear_at_mm > (float)base_goal) base_goal = (uint32_t)ceilf(a->clear_at_mm);
-        /* 回正时已走过的纵向距离在 update_pose 扣除。此处只预扣下一段右转的前进量。
-         * 低速按约 52 mm 计算，高速转向时外轮更容易限幅，逐步减到 8 mm。
-         * 未标定或方向不可靠时不预扣。base_goal 初值 105 mm，始终大于预扣量。 */
-        if (a->signed_feedback == 3u && a->drive_gain) {
-            uint32_t saved = a->drive_gain < 480u ? 52u :
-                a->drive_gain >= 800u ? 8u : 52u - (a->drive_gain - 480u) * 44u / 320u;
-            base_goal -= saved;
-        }
+        goal = AVOID_BYPASS_MM;
+        if (mm >= goal) a->bypass_reached = 1u;
         /* 一拍是一次完成的向右扫描。回扫、旧结果和控制周期不能重复计数。
          * 边走边记录。无有效测量或任一近障都打断连续净空。 */
-        if (a->side_cm > 0 && a->side_cm <= (int16_t)AVOID_SIDE_PRESENT_CM)
-            a->clear_scans = 0;
         if (a->sweep_cycle_done) {
             a->sweep_cycle_done = 0;
             if (a->sweep_cycle_min_cm == 0 ||
@@ -660,20 +609,31 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 if (a->clear_scans < 2u) ++a->clear_scans;
             } else a->clear_scans = 0;
         }
-        if (mm >= base_goal && a->clear_scans >= 2u &&
-            !a->bypass_braked && !(echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {
-            enter(a, AVOID_INWARD, now);
+        /* 新的近障比先前的扫描结果优先，包括刚好达到目标的这一拍。 */
+        if (a->side_cm > 0 && a->side_cm <= (int16_t)AVOID_SIDE_PRESENT_CM)
+            a->clear_scans = 0;
+        /* 固定朝前测距时，即便恰好在到点这一拍制动，也要等正前恢复净空。 */
+        if (a->bypass_braked) {
+            if (now - a->bypass_brake_tick >= 400u / CONTROL_PERIOD_MS)
+                return fail(a, "BLOCKED");
+            if (echo <= (int16_t)OBSTACLE_BRAKE_CM) return 1;
+            a->bypass_braked = 0;
+        }
+        if (echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM) {
+            a->bypass_braked = 1;
+            a->bypass_brake_tick = now;
             return 1;
         }
-        goal = AVOID_HALF_BODY_MM + AVOID_BYPASS_HARD_EXTRA_MM;
-        if (mm >= goal || (mm >= base_goal && (a->clear_scans || a->sweep_cycle_min_cm <= 0 ||
-            a->sweep_cycle_min_cm > (int16_t)AVOID_SIDE_PRESENT_CM))) return 1;
-        /* 未能确认双侧编码器的方向时，仍用原车的低速通过未知侧距区。 */
+        if (a->bypass_reached) {
+            /* 到点后不再发前进轮令。两次完整净空已齐就当拍进入原地右转。 */
+            if (a->clear_scans >= 2u) enter(a, AVOID_INWARD, now);
+            return 1;
+        }
+        /* 距目标越近越平缓，减小编码器分帧和惯性造成的过冲。 */
         speed = a->sweep_cycle_min_cm == 0 ?
             (a->signed_feedback == 3u ? AVOID_CONFIRM_SPEED : AVOID_RETURN_EXTRA_SPEED) : AVOID_SPEED;
-        /* 距计划侧扫点最后一小段先收速，减少惯性前冲。右转仍需新侧扫确认。 */
-        if (a->signed_feedback == 3u && mm < base_goal && base_goal - mm < 28u) {
-            int16_t cap = 48 + (int16_t)(base_goal - mm) * 2;
+        if (a->signed_feedback == 3u && mm < goal && goal - mm < 28u) {
+            int16_t cap = 48 + (int16_t)(goal - mm) * 2;
             if (speed > cap) speed = cap;
         }
         break;  /* 退出本层循环或选择结构。 */
@@ -861,7 +821,10 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             mm >= AVOID_SIDE_MM / 6u && hint_bits != 31u && !(hint_groups & (hint_groups - 1u))) {
             if (now - a->sweep_line_tick > 320u / CONTROL_PERIOD_MS) a->sweep_line_phase = 0;
             if (hint_bits == 16u || hint_bits == 24u || hint_bits == 8u) {
-                a->sweep_line_phase = 1;
+                /* 从左侧向右回切。若连最右探头仍在原道左边的容差区外，
+                 * 此时扫到的是过早的候选线，不能拿它拼出完整的回线序列。 */
+                float right_y = front_y - 2.0f * FRONT_PITCH_MM * cosf(a->heading_rad);
+                a->sweep_line_phase = right_y <= AVOID_LANE_MM ? 1u : 0u;
                 a->sweep_line_tick = now;
             } else if (a->sweep_line_phase && (hint_bits == 28u || hint_bits == 12u)) {
                 a->sweep_line_phase = 3u;  /* 中央和右二压线，右一也可能仍在黑线上。 */
@@ -911,8 +874,17 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 int16_t trim = a->seen_error > 0 ? -13 : a->seen_error < 0 ? 13 :
                     angle < -AVOID_REJOIN_HANDOFF_RAD ? 13 :
                     angle > AVOID_REJOIN_HANDOFF_RAD ? -13 : (int16_t)(-72.0f * angle);
-                speed = 80;
-                turn = (int16_t)(-50.0f * sinf(angle) + trim);
+                speed = (a->verifying && !a->return_near && a->signed_feedback == 3u && fabsf(angle) < 0.45f &&
+                         now-a->line_seen_tick <= 150u/CONTROL_PERIOD_MS &&
+                         now-a->encoder_tick <= 150u/CONTROL_PERIOD_MS) ? 105 : 80;
+                /* 从中央滑入窄白缝后，按当前车速保留弯曲方向。
+                 * 车头还未回正时补偿内外轮响应差，避免在相邻探头间一直平行走。 */
+                if (a->signed_feedback == 3u && !a->seen_error && !a->return_near &&
+                    now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS && fabsf(angle) > 0.07f) {
+                    if (now-a->line_seen_tick > 150u / CONTROL_PERIOD_MS)
+                        trim = angle < 0.0f ? 19 : -19;
+                    turn = (int16_t)(-speed * (AVOID_TRACK_MM * 0.5f / SENSOR_ROW_GAP_MM) * sinf(angle) + trim);
+                } else turn = (int16_t)(-50.0f * sinf(angle) + trim);
                 break;
             }
             if (now-a->line_seen_tick > 450u/CONTROL_PERIOD_MS && fabsf(angle)<0.30f) {  /* 所列条件同时成立时。 */
@@ -1049,19 +1021,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     default:  /* 处理未列出的取值。 */
         return fail(a, "STATE");  /* 记录"STATE"并退出本次避障处理。 */
     }
-    if (a->state == AVOID_BYPASS && a->bypass_braked) {  /* 所列条件同时成立时。 */
-        /* 未启用侧扫时，固定前向的测距也按相同标准复核。 */
-        if (now - a->bypass_brake_tick >= 400u / CONTROL_PERIOD_MS)
-            return fail(a,"BLOCKED");
-        if (echo <= (int16_t)OBSTACLE_BRAKE_CM) return 1;  /* 包含无回波与尚未更新。 */
-        a->bypass_braked = 0;  /* 清零或复位a->bypass_braked。 */
-    }
     if (speed && echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM) {  /* 所列条件同时成立时。 */
-        if (a->state == AVOID_BYPASS) {  /* 运行阶段等于旁通时。 */
-            a->bypass_braked = 1;  /* 将a->bypass_braked置为1。 */
-            a->bypass_brake_tick = now;  /* 设置a->bypass_brake_tick，取值为当前控制拍。 */
-            return 1;  /* 返回1。 */
-        }
         return fail(a, "BLOCKED");  /* 记录"BLOCKED"并退出本次避障处理。 */
     }
     if (a->state != AVOID_BACK && a->state != AVOID_SEEK && a->state != AVOID_GAP_APPROACH && mm >= goal) {  /* 所列条件同时成立时。 */
@@ -1132,13 +1092,18 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     if (a->return_near && (now-a->return_echo_tick)*CONTROL_PERIOD_MS <= 200u) {  /* 所列条件同时成立时。 */
         speed = speed*4/5; turn = turn*4/5;  /* 计算并保存前进速度目标，计算并保存避障半差速。 */
     }
-    /* 同一段连续运动内限制单轮的变化量。障碍、超时等停轮分支
-     * 已在上方直接返回。普通轮令先算堵转助力，再按当前阶段限幅。 */
-    /* 已向左绕开并且验证双轮方向后，边转边走，右内轮仍反转。
-     * 差速底盘的转弯半径约为半轮距乘以平均轮速与半差速之比。 */
-    if ((a->state == AVOID_INWARD || (a->state == AVOID_PARALLEL && a->side_clear)) &&
-        a->signed_feedback == 3u && turn < 0)
-        speed = a->state == AVOID_PARALLEL ? -turn * 4 / 5 : -turn * 3 / 5;
+    /* 前排已锁定窄线时，按同一比例提高速度和差速，保持沿线回正的曲率。
+     * 低速底盘最多补偿 33%，速度较高时逐渐降低，避免一次取样跨过窄线。 */
+    if (a->state == AVOID_BACK && a->stripe_state && !a->limit_check &&
+        !a->confirm_from_gap && !a->return_near && a->signed_feedback == 3u &&
+        a->drive_gain && speed > 0 && now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS) {
+        if (s->raw == 2u || s->raw == 4u || s->raw == 6u || s->raw == 8u || s->raw == 12u) {
+            int16_t pct = a->drive_gain <= PACE_AVOID_GAIN ? 133 :
+                a->drive_gain >= 850u ? 100 : 133 - (int16_t)((a->drive_gain - PACE_AVOID_GAIN) * 33u / 350u);
+            speed = (int16_t)((int32_t)speed * pct / 100);
+            turn = (int16_t)((int32_t)turn * pct / 100);
+        }
+    }
     *left = speed - turn;  /* 计算并保存左侧轮速目标。 */
     *right = speed + turn;  /* 计算并保存右侧轮速目标。 */
     /* 只有新鲜回包显示某侧持续不动才为该侧助力。先算助力、再平滑，
@@ -1152,13 +1117,16 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if ((watched & 2u) && now-a->moved_r >= TURN_ASSIST_WAIT_MS / CONTROL_PERIOD_MS)  /* 所列条件同时成立时。 */
             *right = *right < 0 ? -assist : assist;  /* 设置右侧轮速目标，取值为按条件选择两个候选值之一。 */
     }
-    if ((last_l || last_r) && !a->return_near &&
-        ((a->state == AVOID_BACK && (a->stripe_state || a->signed_feedback == 3u) &&
-          !a->limit_check && !a->confirm_from_gap) ||
-         (a->state == AVOID_PARALLEL && a->side_clear))) {  /* 所列条件同时成立时。 */
-        /* S4从斜行切到回正时，原本右轮一拍内由正转变为反转。
-         * 同步改变两侧的基础轮令，S4 每拍最多改 16 格，S7 最多改 10 格。零速保护直接返回。 */
-        const int16_t step = a->state == AVOID_PARALLEL ? 16 : 10;
+    /* S4 先收掉直行量，再从零建立等大反向轮令，避免斜行与原地转向混合。 */
+    if (a->state == AVOID_PARALLEL && a->side_clear && last_l + last_r > 0 &&
+        last_l >= 0 && last_r >= 0) {
+        int16_t mean = (last_l + last_r) / 2;
+        *left = *right = mean > 16 ? mean - 16 : 0;
+    } else if ((last_l || last_r) && !a->return_near &&
+               a->state == AVOID_BACK && (a->stripe_state || a->signed_feedback == 3u) &&
+               !a->limit_check && !a->confirm_from_gap) {
+        /* S7 换向时限制单拍轮速突变，保护停车不经过这里。 */
+        const int16_t step = 10;
         int16_t dl_cmd = *left - last_l, dr_cmd = *right - last_r;  /* 计算并保存dl_cmd。 */
         int16_t peak = dl_cmd < 0 ? -dl_cmd : dl_cmd;  /* 设置peak，取值为按条件选择两个候选值之一。 */
         if (dr_cmd > peak) peak = dr_cmd;  /* dr_cmd超过peak时，设置peak，取值为dr_cmd。 */

@@ -69,12 +69,15 @@ void USART_SendData(USART_TypeDef *port, uint16_t data)  /* 声明外设配置�
 static const char *ring_label;  /* 跨调用保留ring_label。 */
 void oled_show_ring(const char *label) { ring_label=label; }  /* 接口用途：提交当前路线阶段。 */
 void oled_show_tuning(int16_t e,int16_t l,int16_t r) { (void)e; (void)l; (void)r; }  /* 接口用途：更新显示 oled_show_tuning。 */
+static uint32_t displayed_mm;  /* OLED 最后一次收到的车身中心路程。 */
 static uint32_t displayed_ms;  /* 记录终点计时，便于对照发车和最后一拍。 */
 void oled_show_result(uint32_t elapsed_ms, uint32_t distance_mm, uint16_t gain_milli)
 {
     displayed_ms = elapsed_ms;
+    displayed_mm = distance_mm;
     assert(gain_milli==g_car.pace.gain_milli);
-    assert(distance_mm == g_car.odom.distance_mm);  /* 成绩来自实际的里程计。 */
+    assert(distance_mm == odom_trip_mm(&g_car.odom)); /* 成绩使用双前轮里程。 */
+    assert(distance_mm == g_car.track.finish_dist_mm);
 }
 static const char *status_title;  /* 跨调用保留status_title。 */
 void oled_show_status(const char *a,const char *b) { status_title=a; message = b; }  /* 接口用途：提交两行状态文字。 */
@@ -264,6 +267,14 @@ static void check_finish_distance(void)  /* 接口用途：调用 check_finish_d
     s_encoder_total[AT8236_CH_FR]+=pulses;  /* s_encoder_total[AT8236_CH_FR]累加右侧增量。 */
     total_frame++; run(0,0,1);  /* 有效累计帧计数加一，调用 run。 */
     assert(g_car.track.state==RUN_FINISH && !wheel[0] && !wheel[1]);  /* 校验模拟结果，不满足条件时报告失败。 */
+    {
+        /* 停车锁存后再收到累计数，既不重算成绩，也不让轮子重启。 */
+        uint32_t saved = displayed_mm;
+        s_encoder_total[AT8236_CH_FL]+=100;
+        s_encoder_total[AT8236_CH_FR]+=100;
+        ++total_frame; run(0,0,4);
+        assert(displayed_mm==saved && g_car.track.finish_dist_mm==saved && !wheel[0] && !wheel[1]);
+    }
 }
 
 #ifndef LAP_REPLAY  /* 完整赛道计时仿真复用以上传感器和串口，不重复引入程序入口。 */
@@ -323,6 +334,38 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
     track_init(&g_car.track);  /* 清除上一次运行记录。 */
     avoid_init(&g_car.avoid);  /* 清空绕障状态并标记距离未知。 */
     /* 下列用例必须从未起步的状态开始，不能先预跑120拍。 */
+    if (!strcmp(argv[1],"trip-odometer")) {
+        odom_t o;
+        uint32_t rev = ENCODER_COUNTS_PER_WHEEL_REV;
+        uint32_t circ = WHEEL_CIRCUMFERENCE_MM_Q;
+        uint32_t l=0xffffffc0u, r=45u, i;
+        odom_reset(&o);
+        assert(odom_trip_mm(&o)==ODOM_TRIP_UNKNOWN);
+        /* 上电时有旧计数，发车前有人转轮。两者均不应计入这趟。 */
+        odom_trip_sample(&o,300u,400u,0,0,0,0);
+        odom_trip_sample(&o,l,r,1,-1,0,0);
+        assert(odom_trip_mm(&o)==0u);
+        /* 前进时两侧编码器符号相反，跨过 32 位边界也应累计一圈。 */
+        for (i=0;i<rev;i++) odom_trip_sample(&o,++l,--r,1,-1,1,0);
+        assert(odom_trip_mm(&o)==circ && o.distance_mm==0u);
+        /* 原地转向、单侧半径为零的转弯、倒车，分别增加 0、半圈、一圈。 */
+        l+=rev; r+=rev; odom_trip_sample(&o,l,r,1,-1,1,1);
+        assert(odom_trip_mm(&o)==circ);
+        l+=rev; odom_trip_sample(&o,l,r,1,-1,1,0);
+        assert(odom_trip_mm(&o)==(3u*circ+1u)/2u);
+        l-=rev; r+=rev; odom_trip_sample(&o,l,r,1,-1,1,0);
+        assert(odom_trip_mm(&o)==(5u*circ+1u)/2u);
+        /* 无符号反馈时，匀速原地旋转仍不加路程。跳变后不报虚假总里程。 */
+        odom_reset(&o);
+        odom_trip_sample(&o,0,0,0,0,0,0);
+        odom_trip_sample(&o,rev,rev,0,0,1,1);
+        assert(odom_trip_mm(&o)==0u);
+        odom_trip_sample(&o,2u*rev,4u*rev,1,1,1,0);
+        assert(odom_trip_mm(&o)==2u*circ);
+        odom_trip_sample(&o,100u*rev,4u*rev,1,1,1,0);
+        assert(odom_trip_mm(&o)==ODOM_TRIP_UNKNOWN);
+        return 0;
+    }
     if (!strcmp(argv[1],"launch-center")) { launch_replay(0,0,0,.32); return 0; }
     if (!strcmp(argv[1],"launch-trim")) { launch_replay(1,0,0,.32); return 0; }
     if (!strcmp(argv[1],"launch-late")) { launch_replay(1,1,0,.32); return 0; }
@@ -684,7 +727,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         avoid_init(&a); a.state=AVOID_BYPASS; a.sweep_cycle_min_cm=0;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为旁通，清零或复位a.sweep_cycle_min_cm。 */
         assert(avoid_step(&a,1,-1,1,&s,&l,&r) && l==AVOID_RETURN_EXTRA_SPEED && r==l);  /* 校验模拟结果，不满足条件时报告失败。 */
         s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
-            AVOID_HALF_BODY_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;  /* 计算并保存s_encoder_total[AT8236_CH_FL]。 */
+            AVOID_BYPASS_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;  /* 计算并保存s_encoder_total[AT8236_CH_FL]。 */
         ++total_frame;  /* 有效累计帧计数加一。 */
         a.sweep_cycle_done=1;  /* 将a.sweep_cycle_done置为1。 */
         assert(avoid_step(&a,10,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_BYPASS);  /* 校验模拟结果，不满足条件时报告失败。 */
@@ -696,7 +739,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         avoid_t a; sensor_t s={0}; int16_t l, r;
         avoid_init(&a); a.state=AVOID_BYPASS;
         s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
-            AVOID_HALF_BODY_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
+            AVOID_BYPASS_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
         ++total_frame;
         assert(avoid_step(&a,10,-1,1,&s,&l,&r) && !l && !r && !a.clear_scans);
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=-1;
@@ -717,50 +760,59 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         a.sweep_cycle_done=1;
         assert(avoid_step(&a,17,-1,1,&s,&l,&r) && a.clear_scans==2 && a.state==AVOID_BYPASS);
         s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
-            AVOID_HALF_BODY_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
+            AVOID_BYPASS_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
         ++total_frame;
         assert(avoid_step(&a,18,-1,1,&s,&l,&r) && a.state==AVOID_INWARD);
-    } else if (!strcmp(argv[1], "side-echo-projection")) {
-        /* 角度与本次测距成对使用。直道附近的近回波延长车尾净空下限，
-         * 另一侧的回波和丢失的包都不能任意改变这个下限。 */
-        avoid_t a; sensor_t s={0}; int16_t l, r;
-        float first;
-        avoid_init(&a); a.state=AVOID_BYPASS; a.lateral_mm=AVOID_SIDE_MM;
-        a.side_deg=SERVO_SWEEP_LOW_DEG; a.side_cm=14;
-        assert(avoid_step(&a,1,-1,1,&s,&l,&r) && l>0 && r>0);
-        first=a.clear_at_mm;
-        /* 14 cm 向右 80°。前向 24.31 mm，边缘向左 102.13 mm，多留 17.13 mm。
-         * 加上探头前伸 5、半车长 105 和侧扫余量 24，预期为 175.44 mm。 */
-        assert(first>175.3f && first<175.6f);
-        a.side_cm=39;
-        assert(avoid_step(&a,2,-1,1,&s,&l,&r) && a.clear_at_mm==first);
-        a.side_cm=19; a.side_deg=SERVO_SWEEP_LOW_DEG+SERVO_SWEEP_STEP_DEG;
-        /* 19 cm 向右 50°。前向 122.13 mm，边缘向左 94.45 mm，合计 265.58 mm。 */
-        assert(avoid_step(&a,3,-1,1,&s,&l,&r) && a.clear_at_mm>first);
-        assert(a.clear_at_mm>265.4f && a.clear_at_mm<265.8f);
-        first=a.clear_at_mm;
-        a.side_cm=-1;
-        assert(avoid_step(&a,4,-1,1,&s,&l,&r) && a.clear_at_mm==first);
-    } else if (!strcmp(argv[1], "half-body-bypass")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
+    } else if (!strcmp(argv[1], "bypass-fixed-distance")) {
+        /* 净空提前到达不能少走，刚到目标又有近障时也不能多走。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        unsigned target=(AVOID_BYPASS_MM*ENCODER_COUNTS_PER_WHEEL_REV+
+                         WHEEL_CIRCUMFERENCE_MM_Q-1u)/WHEEL_CIRCUMFERENCE_MM_Q;
+        avoid_init(&a); a.state=AVOID_BYPASS; a.drive_gain=850u;
+        a.clear_scans=2;
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=target-1u;
+        ++total_frame;
+        assert(avoid_step(&a,1,-1,1,&s,&l,&r) && l>0 && r>0 && a.state==AVOID_BYPASS);
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=target;
+        ++total_frame;
+        a.side_cm=14;
+        assert(avoid_step(&a,2,-1,1,&s,&l,&r) && !l && !r && !a.clear_scans && a.bypass_reached);
+        /* 停稳后少报一个脉冲也不能重新起步。 */
+        s_encoder_total[AT8236_CH_FR]=target-1u; ++total_frame;
+        a.side_cm=-1; a.sweep_cycle_done=1; a.sweep_cycle_min_cm=0;
+        assert(avoid_step(&a,3,-1,1,&s,&l,&r) && !l && !r && a.clear_scans==1);
+        a.sweep_cycle_done=1;
+        assert(avoid_step(&a,4,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_INWARD);
+    } else if (!strcmp(argv[1], "bypass-wait-at-goal")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;  /* 声明a，计算并保存s，声明左、右。 */
         unsigned mm;  /* 声明本段轮程毫米数。 */
         avoid_init(&a); a.state=AVOID_BYPASS;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为旁通。 */
-        for(mm=1;mm<=AVOID_HALF_BODY_MM;mm++) {  /* 按初值、继续条件和步进依次处理各项。 */
+        for(mm=1;mm<=AVOID_BYPASS_MM;mm++) {  /* 按初值、继续条件和步进依次处理各项。 */
             unsigned counts=(mm*ENCODER_COUNTS_PER_WHEEL_REV+WHEEL_CIRCUMFERENCE_MM_Q-1u)  /* 计算并保存脉冲数。 */
                             /WHEEL_CIRCUMFERENCE_MM_Q;  /* 本句完成前面启动的计算或调用。 */
             s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=counts;  /* 计算并保存s_encoder_total[AT8236_CH_FL]。 */
             ++total_frame;  /* 有效累计帧计数加一。 */
             assert(avoid_step(&a,100+mm,-1,1,&s,&l,&r));  /* 校验模拟结果，不满足条件时报告失败。 */
-            if(mm<AVOID_HALF_BODY_MM) assert(a.state==AVOID_BYPASS && l>0 && r>0);  /* 本段轮程毫米数小于AVOID_HALF_BODY_MM时，校验模拟结果，不满足条件时报告失败。 */
+            if(mm<AVOID_BYPASS_MM) assert(a.state==AVOID_BYPASS && l>0 && r>0);  /* 本段轮程毫米数小于AVOID_BYPASS_MM时，校验模拟结果，不满足条件时报告失败。 */
         }
         assert(a.state==AVOID_BYPASS && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=20;  /* 将a.sweep_cycle_done置为1，设置a.sweep_cycle_min_cm，取值为20。 */
-        assert(avoid_step(&a,206,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && l>0 && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
+        assert(avoid_step(&a,101+mm,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
         a.sweep_cycle_done=1; a.sweep_cycle_min_cm=90;  /* 将a.sweep_cycle_done置为1，设置a.sweep_cycle_min_cm，取值为90。 */
-        assert(avoid_step(&a,207,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && a.clear_scans==1);
-        assert(avoid_step(&a,208,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && a.clear_scans==1);
+        assert(avoid_step(&a,102+mm,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && a.clear_scans==1);
+        assert(avoid_step(&a,103+mm,-1,1,&s,&l,&r) && a.state==AVOID_BYPASS && a.clear_scans==1);
         a.sweep_cycle_done=1;
-        assert(avoid_step(&a,209,-1,1,&s,&l,&r) && a.state==AVOID_INWARD && !l && !r);
+        assert(avoid_step(&a,104+mm,-1,1,&s,&l,&r) && a.state==AVOID_INWARD && !l && !r);
+    } else if (!strcmp(argv[1], "bypass-brake-at-goal")) {
+        /* 正前制动和里程到点同拍，前方未复核时不能提前右转。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_BYPASS; a.clear_scans=2;
+        s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
+            AVOID_BYPASS_MM*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q+1;
+        ++total_frame;
+        assert(avoid_step(&a,1,5,1,&s,&l,&r) && !l && !r && a.bypass_reached && a.bypass_braked);
+        assert(avoid_step(&a,8,-1,1,&s,&l,&r) && !l && !r && a.state==AVOID_BYPASS);
+        assert(avoid_step(&a,15,12,1,&s,&l,&r) && !l && !r && a.state==AVOID_INWARD);
     } else if (!strcmp(argv[1], "bypass-echo")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l=0,r=0;  /* 声明a，计算并保存s，计算并保存左。 */
         avoid_init(&a); a.state=AVOID_BYPASS; a.encoder_tick=100;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为旁通，设置最近有效编码器帧时刻，取值为100。 */
@@ -906,8 +958,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             a.signed_feedback=3u;
             a.last_r=sign*AVOID_PIVOT_SPEED;
             a.last_l=-a.last_r;
-            assert(avoid_step(&a,21,-1,1,&line,&l,&r) && sign*(r-l)==198 && l+r==(sign>0 ? 0 : 118));
-            assert(avoid_step(&a,22,-1,1,&line,&l,&r) && sign*(r-l)==186 && l+r==(sign>0 ? 0 : 110));
+            assert(avoid_step(&a,21,-1,1,&line,&l,&r) && sign*(r-l)==198 && l+r==0);
+            assert(avoid_step(&a,22,-1,1,&line,&l,&r) && sign*(r-l)==186 && l+r==0);
             a.heading_rad=target;
             assert(avoid_step(&a,23,-1,1,&line,&l,&r) && !l && !r);
             assert(a.state==(sign>0 ? AVOID_OFFSET : AVOID_BACK));
@@ -1036,7 +1088,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         for (t=101;t<=112;t++) {
             a.moved_l=a.moved_r=t;
             assert(avoid_step(&a,t,-1,1,&s,&l,&r) && a.state==AVOID_PARALLEL);
-            assert(l>0 && r<=previous && previous-r<=20);
+            assert(r>=0 ? (l==r && r<=previous && previous-r<=16) : (l==-r && previous<=0));
             previous=r;
         }
         assert(r<0);

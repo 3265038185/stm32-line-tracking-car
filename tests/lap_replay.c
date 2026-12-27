@@ -214,10 +214,13 @@ static int line_at(double s, int *mid)
 int main(int argc, char **argv)
 {
     double s = 0, h = CONTROL_PERIOD_MS / 1000.0;
+    double center_mm = 0.0; /* 由模拟车轮位移独立积分，不用固件的里程数反推。 */
     double bias=0, offset=0;  /* 左右轮响应偏差与进入绕障直道时的车身横向偏移。 */
     unsigned tick;
     int in=0, out=0, avoiding=0, done=0, started=0;
     unsigned last_stage=0, last_avoid=0;
+    unsigned stripe_tick=0, handoff_ticks=0, handoff_stops=0, low_ticks=0;
+    double bypass_start=0.0, bypass_mm=0.0;
     trace = argc > 1 && !strcmp(argv[argc-1], "trace");
     if (trace) argc--;
     gain = argc>1 ? atof(argv[1]) : 0.34;
@@ -269,6 +272,7 @@ int main(int argc, char **argv)
         speed_r += alpha * (wheel[1]*gain*(1+bias)-speed_r);
         dl = speed_l*h; dr = speed_r*h; ds=(dl+dr)/2;
         if (ds/h>max_speed) max_speed=ds/h;
+        center_mm += fabs(ds); /* 转弯、绕障和终点前的最后一段都属于本趟。 */
         sample_encoders(dl,dr);
         if (avoiding) {
             obstacle_tick(ds,(dr-dl)/AVOID_TRACK_MM,&front,&mid);
@@ -310,10 +314,19 @@ int main(int argc, char **argv)
             } else white_run=0;
         }
         watch_commands(s);
+        /* 用串口实际发出的两侧轮令统计接线过程，不把原地转向误记为停车。 */
+        if (g_car.avoid.state==AVOID_BYPASS && last_avoid!=AVOID_BYPASS) bypass_start=x;
+        if (g_car.avoid.state==AVOID_BACK && g_car.avoid.stripe_state && !stripe_tick)
+            stripe_tick=tick;
+        if (stripe_tick && !resumed) {
+            if (!wheel[0] && !wheel[1]) handoff_stops++;
+            if (wheel[0]+wheel[1]<200) low_ticks++;
+        }
         if (!pivot_started && g_car.avoid.state==AVOID_INWARD) {
-            inward_x=x; pivot_started=1;  /* 记下开始右转的位置。 */
+            bypass_mm=x-bypass_start; inward_x=x; pivot_started=1;  /* 记下开始右转的位置。 */
         }
         if (!resumed && g_car.avoid.completed && g_car.avoid.state==AVOID_NORMAL) {
+            if (stripe_tick) handoff_ticks=tick-stripe_tick;
             resumed=1; center_resume=x-790.0-depth;
             front_resume=center_resume+SENSOR_ROW_GAP_MM*cos(angle);
             resume_y=y; resume_angle=angle;
@@ -337,6 +350,8 @@ int main(int argc, char **argv)
         if (g_car.track.phase==END_STOPPED || g_car.avoid.state==AVOID_FAILED ||
             (status_title && !strcmp(status_title,"STOP")) || s>9400 || closest<85.0) break;
     }
+    printf("s5_mm=%.1f handoff_ms=%u low_ms=%u stop_ms=%u ",bypass_mm,
+           handoff_ticks*CONTROL_PERIOD_MS,low_ticks*CONTROL_PERIOD_MS,handoff_stops*CONTROL_PERIOD_MS);
     if (disturb) printf("inj=%u ", injected);
     if (disturb == 6) printf("lost=%u/%u/%u ", missed_frame, lost_echo, hidden_front);
     printf("pauses=%u white=%u span=%u ",rolling_pauses,white_ticks*CONTROL_PERIOD_MS,longest_white*CONTROL_PERIOD_MS);
@@ -359,11 +374,14 @@ int main(int argc, char **argv)
     printf(" box=%.1f front=%.1f return=%.1f y0=%.1f yaw0=%.3f peaks=%d,%d,%d,%d,%d",
         box_gap,front_resume,center_resume+790.0+depth-inward_x,resume_y,resume_angle,
         zone_steps[0],zone_steps[1],zone_steps[2],zone_steps[3],zone_steps[4]);
+    printf(" trip_mm=%u model_mm=%.2f", (unsigned)displayed_mm, center_mm);
     /* 从左到右依次为下环入口、下环出口、上方小圈入口和出口。 */
     printf(" steps=%d,%d,%d,%d",peak_steps[0],peak_steps[1],peak_steps[2],peak_steps[3]);
     puts("");
     if (g_car.track.state!=RUN_FINISH || !done || !in || !out || !phase_ticks[4] ||
         g_car.avoid.completed != 1 || closest < 85 || !resumed || !pivot_started ||
+        /* 编码器按帧采样，换向时有量化误差。正常全程允许的误差为 1%。 */
+        !displayed_mm || fabs((double)displayed_mm - center_mm) > center_mm * 0.01 ||
         /* 在这组正常全程工况，普通循迹不能停轮或在一拍内跳变超过单轮量程的10%。 */
         rolling_pauses || zone_steps[0]>DRIVER_COMMAND_LIMIT/10 ||
         box_gap<=0 || front_resume>=600.0 ||
