@@ -161,6 +161,7 @@
 #define WHEEL_CIRCUMFERENCE_MM_Q  ((uint32_t)(WHEEL_DIAMETER_MM * 31416u / 10000u))  /* 定义编译期常量或宏 WHEEL_CIRCUMFERENCE_MM_Q。 */
 
 /* ============================= 分段速度（待整定） ============================= */
+#define ROAD_CRUISE_COMMAND   335   /* 仅普通道路提速，弯道和特殊路段仍使用各自目标。 */
 #define TRACK_REFERENCE_SPEED  305          /* 已跑通赛道的基准，用于计算左右轮的比例 */
 #define BASE_SPEED_STRAIGHT    480          /* 循迹目标轮速绝对值上限 */
 #define CONNECTOR_FOLLOW_LIMIT 340          /* 连接段后半程窄线的单轮上限；宽线仍提前收速 */
@@ -188,7 +189,7 @@
 /* 分开限制前进和差速。轮令 285 通过串口表达为 0.285。G 是速度换算系数乘
  * 1000，估计车速 = 平均轮令 × G / 1000（mm/s）。用两个独立上限约束慢车和快车。 */
 #define PACE_LEARN_COMMAND     160u  /* 尚未得到可信速度反馈时保持原来的标定速度。 */
-#define PACE_MEAN_COMMAND      (TRACK_REFERENCE_SPEED * 1u) /* 普通巡航平均轮令上限，随巡航基准调整。 */
+#define PACE_MEAN_COMMAND      (ROAD_CRUISE_COMMAND * 1u) /* 普通巡航平均轮令上限，随巡航基准调整。 */
 #define PACE_ROAD_MM_S         145u  /* 有标定值时的道路前进速度上限，单位 mm/s。 */
 #define PACE_FORK_MM_S         105u   /* 过下十字后为分叉识别留时间。 */
 #define PACE_ENTRY_MM_S         95u   /* 第一处分叉到真正入口的估速上限。 */
@@ -291,13 +292,12 @@
 #define AVOID_TRACK_MM        150u  /* 两侧轮胎中心距；原地转向还受轮胎滑动影响 */
 #define AVOID_OUT_MIN_RAD     0.94248f /* 54°，保留已实测的左绕角下限，近障按实际测距加大角度。 */
 #define AVOID_LEG_MIN_RAD     1.04720f /* 60度：回切时确保有足够朝向原道的分量 */
-#define AVOID_RETURN_EXTRA_RAD 0.069813f /* 仅回切增加4度 */
+#define AVOID_RETURN_EXTRA_RAD 0.121813f /* 约 7°，集中在 S6 原地完成，S7 不再叠加转角。 */
 #define AVOID_LEG_MAX_RAD     1.36136f /* 78度：近距离起绕时的最大斜行角 */
 #define AVOID_OFFSET_MM        13u  /* 左转后起步约 13 mm，S4 继续走完斜边后再原地回正 */
 #define AVOID_SIDE_MM         240u  /* 目标横向位移，保留实车左绕轨迹；与 S5 的纯直行分开 */
 #define AVOID_APPROACH_GRACE_MS 500u /* 中央接线前额外允许的低速斜行时间 */
 #define AVOID_RETURN_EXTRA_MS (200u + AVOID_APPROACH_GRACE_MS)  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_MS。 */
-#define AVOID_BACK_TRIM_RAD 0.331613f /* 斜行补角由4度增加至19度，接线后立即结束 */
 #define AVOID_BACK_TRIM_MM 145u  /* 定义编译期常量或宏 AVOID_BACK_TRIM_MM。 */
 #define AVOID_BACK_LIMIT_MM 540u /* 回线斜行的上限，达到后进入复核，不是要求直走的距离。 */
 #define AVOID_RETURN_EXTRA_SPEED 95  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_SPEED。 */

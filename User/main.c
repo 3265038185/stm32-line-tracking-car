@@ -656,6 +656,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     enum { JOIN_SIDE_SPEED = 215 };  /* 内侧单路纠偏时的平均轮令目标。 */
     /* 车速标定很高时，直接用原有道路限速曲线，避免出口来不及对线。 */
     uint8_t ramp_room = g_car.pace.gain_milli * JOIN_SIDE_SPEED <= PACE_ROAD_MM_S * 1000u;
+    static uint8_t join_side_ticks; /* 单独右二须持续出现才开始修正。 */
     static uint8_t join_ticks;
     static int16_t join_trim;  /* 以车速的千分数记录交接时还需保留的差速。 */
     static uint32_t join_start;
@@ -1189,6 +1190,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                  * 两套斜坡叠加会压低差速，车头在探头间的白缝中停留过久。 */
                 if (previous_left > 0 && previous_right > 0 && (raw_line.raw & 4u) &&
                     ramp_room) {
+                    join_side_ticks = 0;
                     join_ticks = 1500u / CONTROL_PERIOD_MS;
                     join_start = g_car.odom.distance_mm;
                     /* 车头居中时仍有航向误差。半差速/车速约为 -轮距×航向角/(2×前探距)。
@@ -2717,6 +2719,37 @@ publish_wheels:
             output_right += lift;
         }
     }
+    /* 只有普通巡航允许提前用原始探头做一次小幅预纠偏。路口、避障、
+     * 环岛、丢线判断继续使用三拍多数表决，单次噪声不能改变路线状态。 */
+    if (!join_ticks && !stop && !fault && !corner && !crossing && !leaving_loop &&
+        !rejoining && !hold_output && !filter_old_entry && !fork && !fork_preview &&
+        !obstacle_nearby && !approach_object && !missing && !exit_guard &&
+        !junction_slow_ticks && !loop_tail && !small_loop && state == RUN_LINEFOLLOW &&
+        (route == START_X || route == UPPER_IN || route == RETURN_X) &&
+        g_car.pace.valid_motion && output_left > 0 && output_right > 0 &&
+        (physical_mask == 4u || (front_sample_now == 4u && g_car.pace.trim_ticks &&
+         g_car.pace.trim_ticks <= 8u && (physical_mask == 2u || physical_mask == 8u)))) {
+        int16_t mean = (output_left + output_right) / 2;
+        int16_t previous = (g_car.pace.left + g_car.pace.right) / 2;
+        if (front_sample_now == 4u && physical_mask != 4u) {
+            /* 回中首拍就收差速，不能在多数投票尚未更新时继续加转向。 */
+            output_left = output_right = previous;
+        } else if (front_sample_now == 4u && mean >= TRACK_REFERENCE_SPEED - 5 &&
+            route != RETURN_X && (!mid_valid || abs_i16(mid_error) <= 50)) {
+            int16_t next = previous + 5;
+            int16_t rise = (next > ROAD_CRUISE_COMMAND ? ROAD_CRUISE_COMMAND : next) - mean;
+            if (rise > 0) { output_left += rise; output_right += rise; }
+        } else if (front_sample_now == 2u || front_sample_now == 6u ||
+                   front_sample_now == 8u || front_sample_now == 12u) {
+            int16_t preview = (front_sample_now & 2u) ? 6 : -6;
+            if (mean > 100 && abs_i16(output_right - output_left) <= 12) {
+                if (previous >= TRACK_REFERENCE_SPEED && previous <= ROAD_CRUISE_COMMAND)
+                    mean = previous;
+                output_left = mean - preview;
+                output_right = mean + preview;
+            }
+        }
+    }
     if (join_ticks) {
         int16_t prev = (g_car.pace.left + g_car.pace.right) / 2;
         int16_t trim = (g_car.pace.right - g_car.pace.left) / 2;
@@ -2731,14 +2764,22 @@ publish_wheels:
             int16_t mean = prev;
             int16_t tail;
             if (physical_mask && !missing) {
-                int16_t goal = (physical_mask & 4u) ? TRACK_REFERENCE_SPEED : JOIN_SIDE_SPEED;
+                /* 短暂压到相邻探头不切换速度档，持续偏离时才收速。 */
+                int16_t goal = (physical_mask & 4u) || g_car.pace.trim_ticks < 8u ?
+                    TRACK_REFERENCE_SPEED : 255;
                 mean = approach_command(prev, goal, 4, 4);
             }
             /* 车头刚回到线时先保持航向修正，随行程按二次曲线平滑撤掉。 */
             tail = (int32_t)join_trim * mean * (int32_t)(SENSOR_ROW_GAP_MM - travel * travel / SENSOR_ROW_GAP_MM) /
                    (int32_t)(1000u * SENSOR_ROW_GAP_MM);
             if (physical_mask & 3u) tail += (physical_mask & 4u) ? 12 : 40;
-            if (physical_mask & 24u) tail -= (physical_mask & 4u) ? 12 : 40;
+            if (physical_mask == 8u) {
+                if (join_side_ticks < 3u) ++join_side_ticks;
+                if (join_side_ticks >= 3u) tail -= 48;
+            } else {
+                join_side_ticks = 0;
+                if (physical_mask & 8u) tail -= 12;
+            }
             trim = approach_command(trim, tail, 5, 5);
             output_left = mean - trim;
             output_right = mean + trim;

@@ -10,7 +10,7 @@
 #include <string.h>  /* 引入string.h中的接口与类型。 */
 #include <math.h>  /* 引入math.h中的接口与类型。 */
 
-/* 左绕可采用较小角度，但右转仍保留原有的最小角度，再由调用点叠加 4°。 */
+/* 左绕可采用较小角度，但右转仍保留原有的最小角度，再由调用点叠加约 7°。 */
 static float inward_leg(const avoid_t *a)
 {
     return fmaxf(a->leg_angle, AVOID_LEG_MIN_RAD);
@@ -45,6 +45,7 @@ static void enter(avoid_t *a, avoid_state_t next, uint32_t now)  /* 接口用途
         a->start_r = (uint32_t)at8236_encoder_total(AT8236_CH_FR);  /* 计算并保存起点右。 */
     }
     a->sweep_line_phase = 0;  /* 不跨避障阶段拼接两段黑线。 */
+    a->back_right_ticks = 0;
     a->coast_r_mm = 0.0f;  /* 不把换向前的惯性带入下一阶段。 */
     a->state = next;  /* 设置运行阶段，取值为下一避障阶段。 */
 #if SERVO_ENABLE && SERVO_AVOID_LOOK_ENABLE  /* 编译时选择对应实现。 */
@@ -638,7 +639,10 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         }
         break;  /* 退出本层循环或选择结构。 */
     }
-    case AVOID_BACK:  /* 处理斜行寻线。 */
+    case AVOID_BACK:
+        /* 未压到原线时的右二可能只是横穿，不能给接弯计数。 */
+        if (s->raw != 8u || !a->stripe_state || !a->verifying || a->limit_check)
+            a->back_right_ticks = 0;
         /* 超过预计轮程后继续低速找线。里程可能因打滑漂移，不能用预计横坐标
          * 否决前排连续读到的中央窄线。仅右侧、宽黑和全白均不能交接。 */
         if (a->limit_check) {  /* 上限复核标志非零时。 */
@@ -788,7 +792,19 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 /* 右弯紧挨障碍时，前排先稳定跟住中央，再移到右二。
              * 与刚回线时只有右侧碰线不同，必须已沿中央线前进且车心已接近原道。
              * 允许交给正常循迹接弯，避免继续按旧直线回正，越过右弯。 */
+            /* 已跟住中央后，短暂擦到右二时沿用上拍前进轮令。不能用
+             * 右二的一拍去反向纠偏，也不把这几拍计作新的中央证据。 */
             if (adjacent && a->stripe_state && a->verifying && !expired &&
+                s->raw == 8u && !a->return_near && last_l > 0 && last_r > 0 &&
+                !(echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {
+                if (a->back_right_ticks < 3u) ++a->back_right_ticks;
+                if (a->back_right_ticks < 3u) {
+                    *left = a->last_l = last_l;
+                    *right = a->last_r = last_r;
+                    return 1;
+                }
+            } else a->back_right_ticks = 0;
+            if (a->back_right_ticks >= 3u &&
                 s->raw == 8u && a->heading_rad < 0.0f && a->heading_rad >= -0.35f &&
                 fabsf(a->lateral_mm) <= 24.0f && !a->return_near &&
                 a->forward_counts * WHEEL_CIRCUMFERENCE_MM_Q >=
@@ -1135,16 +1151,17 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (turn > 18) turn = 18;  /* 避障半差速超过18时，设置避障半差速，取值为18。 */
         if (turn < -18) turn = -18;  /* 求出判断式，非零才执行分支，计算并保存避障半差速。 */
     }
-    /* Add up to nineteen degrees while rolling, after clearing the corner.
-     * Central/left line evidence and close sonar returns take priority. */
+    /* 中央或左侧见线后优先按实测线位纠偏，不再跟随入射航向。 */
     if (a->state == AVOID_BACK && speed && !a->stripe_state && !a->confirm_from_gap &&
         !a->limit_check && !a->return_near && !(s->raw & 7u) &&
         mm >= AVOID_BACK_TRIM_MM && a->heading_rad < -0.5f) {  /* 所列条件同时成立时。 */
-        float remaining = a->heading_rad + inward_leg(a) + AVOID_RETURN_EXTRA_RAD + AVOID_BACK_TRIM_RAD;  /* 计算并保存remaining。 */
-        if (remaining > 0.0f) {  /* remaining超过0.0f时。 */
-            turn = -(int16_t)(remaining * 220.0f + 3.0f);  /* 计算并保存避障半差速。 */
-            if (turn < -55) turn = -55;  /* 求出判断式，非零才执行分支，计算并保存避障半差速。 */
-        } else turn = 0;  /* 前面分支未命中，清零或复位避障半差速。 */
+        /* 保持 S6 转好的方向，去掉斜行中途的额外右扭。 */
+        if (a->signed_feedback == 3u && now - a->encoder_tick <= PACE_STALE_MS / CONTROL_PERIOD_MS) {
+            float remaining = a->heading_rad + inward_leg(a) + AVOID_RETURN_EXTRA_RAD;
+            turn = (int16_t)(-remaining * 100.0f);
+            if (turn < -18) turn = -18;
+            if (turn > 18) turn = 18;
+        }
     }
     /* 把本段计划的前进和转向分给两个车侧。
      * 指针前的 * 表示把结果写回主程序提供的变量。 */

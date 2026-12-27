@@ -151,7 +151,7 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         p->edge_mask = mask;
         if (p->trim_ticks < 255u) p->trim_ticks++;
         if (p->trim_ticks <= 80u / CONTROL_PERIOD_MS && mean >= 180 && diff >= -60 && diff <= 60) {
-            wanted = sign * ((mask & 4u) ? 12 : 24);  /* 短偏先轻推，持续超过80 ms再按弯道力度纠偏。 */
+            wanted = sign * ((mask & 4u) ? 15 : 30);  /* 短偏先轻推，持续超过80 ms再按弯道力度纠偏。 */
             if (diff < wanted - 10) diff += 10;
             else if (diff > wanted + 10) diff -= 10;
             else diff = wanted;
@@ -193,13 +193,13 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         if (mask & 17u) {
             /* 还同时压着内侧时，均速分两级收下去，减少外沿反复亮灭引起的顿挫。 */
             limit = (mask == 1u || mask == 16u) ? 165 : 185;
-            wanted = (mask == 1u || mask == 16u) ? 112 : 90;
+            wanted = (mask == 1u || mask == 16u) ? 127 : 105;
         } else if (mask & 4u) {
             limit = 265;
-            wanted = 32;  /* 仅偏半格。 */
+            wanted = 39;  /* 仅偏半格。 */
         } else {
             limit = 215;
-            wanted = 58;  /* 相邻内侧单路见黑。 */
+            wanted = 70;  /* 相邻内侧单路见黑。 */
         }
         /* 从轻微偏移进入持续纠偏时，先保住前进量。只有外沿压线才需要快速减速。 */
         if (mean > limit) {

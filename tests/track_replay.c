@@ -326,7 +326,8 @@ static void launch_replay(int tilt, int late, int one_wheel, double gain)
         assert(!reached && mean <= (int)(PACE_FORK_MM_S / gain) + 5);  /* 快底盘须遵守路段速度。 */
     } else {
         assert(reached && reached <= (late ? 430u : 170u));
-        assert(mean >= (int)PACE_MEAN_COMMAND - 3);
+        /* 此时已进入环岛前的分叉准备区，不能用普通直道上限验收。 */
+            assert(abs(mean - TRACK_REFERENCE_SPEED) <= 3);
     }
 }
 
@@ -391,7 +392,13 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         /* 用最终串口帧检查左右短偏。运动数据有效时，轻微偏航不能把匀速变成急转。 */
         int side, peak[2]={0};
         g_car.pace.gain_milli=320;
-        run(4,6,60);  /* 让加速斜坡走到新的巡航上限，再注入短偏。 */
+        /* 标定已完成且运动反馈有效，先在直线上达到目标，再注入短偏。 */
+        for (i=0;i<85;++i) {
+            g_car.pace.valid_motion=1;
+            g_car.pace.sample_tick=g_control_ticks;
+            run(4,6,1);
+        }
+        assert(abs(wheel[0]+wheel[1]-2*(int)ROAD_CRUISE_COMMAND)<=5);
         for (side=0;side<2;++side) {
             int previous=wheel[1]-wheel[0], sign=side ? -1 : 1;
             for (i=0;i<20;++i) {
@@ -486,17 +493,18 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
     } else if (!strcmp(argv[1], "rolling-trim")) {  /* 前面分支未命中，检查括号内判据的反向结果。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;  /* 声明a，计算并保存s，声明左、右。 */
         avoid_init(&a); a.state=AVOID_BACK; a.encoder_tick=100;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为斜行寻线，设置最近有效编码器帧时刻，取值为100。 */
-        a.heading_rad=-(a.leg_angle+AVOID_RETURN_EXTRA_RAD);  /* 计算并保存相对原道的航向角。 */
+        /* 目标角不变时直行，两侧的角度偏差得到对称修正。 */
+        a.leg_angle=AVOID_LEG_MIN_RAD;
+        a.signed_feedback=3;
+        a.heading_rad=-(a.leg_angle+AVOID_RETURN_EXTRA_RAD);
         s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=
-            (AVOID_BACK_TRIM_MM+5u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;  /* 计算并保存s_encoder_total[AT8236_CH_FL]。 */
-        ++total_frame; sensor_select(&s,16);  /* 有效累计帧计数加一，从当前位图计算线位、偏差和丢线标志。 */
-        assert(avoid_step(&a,100,-1,1,&s,&l,&r) && l>r && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
-        /* At the former 4-degree trim, another 15 degrees remain. */
-        a.heading_rad-=0.069813f;  /* 相对原道的航向角扣除右侧量。 */
-        assert(fabsf(AVOID_BACK_TRIM_RAD-0.069813f-0.261799f)<0.00001f);  /* 校验模拟结果，不满足条件时报告失败。 */
-        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && l>r && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
-        a.heading_rad-=0.261799f+0.01f;  /* 相对原道的航向角扣除右侧量。 */
-        assert(avoid_step(&a,102,-1,1,&s,&l,&r) && l==r && r>0);  /* 校验模拟结果，不满足条件时报告失败。 */
+            (AVOID_BACK_TRIM_MM+5u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+        ++total_frame; sensor_select(&s,16);
+        assert(avoid_step(&a,100,-1,1,&s,&l,&r) && l==r && r>0);
+        a.heading_rad-=0.07f;
+        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && r>l && l>0);
+        a.heading_rad+=0.14f;
+        assert(avoid_step(&a,102,-1,1,&s,&l,&r) && l>r && r>0);
         assert(avoid_step(&a,103,3,1,&s,&l,&r) && !l && !r && a.state==AVOID_FAILED);  /* 校验模拟结果，不满足条件时报告失败。 */
     } else if (!strcmp(argv[1], "return-extra") || !strcmp(argv[1], "return-unseen")) {  /* 前面分支未命中，任一条件成立时。 */
         avoid_t a; sensor_t s={0};int16_t l,r;unsigned t;  /* 声明a，计算并保存s，声明左、右，声明t。 */
@@ -943,7 +951,9 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;  /* 声明a，计算并保存s，声明左、右。 */
         avoid_init(&a); a.state=AVOID_INWARD;  /* 清空绕障状态并标记距离未知，设置运行阶段，取值为右转回线。 */
         a.entered=a.encoder_tick=100; a.encoder_frame=total_frame;  /* 计算并保存a.entered，设置累计编码器帧序号，取值为有效累计帧计数。 */
-        a.heading_rad=-a.leg_angle;  /* 计算并保存相对原道的航向角。 */
+        /* 距当前 S6 目标仍差约 4° 时断帧，补回转角后再切到斜行。 */
+        a.leg_angle=AVOID_LEG_MIN_RAD;
+        a.heading_rad=-(a.leg_angle+AVOID_RETURN_EXTRA_RAD-0.069813f);
         assert(avoid_step(&a,101,-1,1,&s,&l,&r) && l>0 && r<0);  /* 校验模拟结果，不满足条件时报告失败。 */
         assert(avoid_step(&a,125,-1,1,&s,&l,&r) && !l && !r);  /* 校验模拟结果，不满足条件时报告失败。 */
         s_encoder_total[AT8236_CH_FL]+=100;  /* s_encoder_total[AT8236_CH_FL]累加右侧增量。 */
@@ -1144,6 +1154,19 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             previous=r;
         }
         assert(r<0);
+    } else if (!strcmp(argv[1], "s7-right-flicker")) {
+        /* 中央已验证足够距离。右二短亮不能触发直接交接，连续右二可接弯。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_BACK; a.stripe_state=a.verifying=1;
+        a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
+        a.heading_rad=-0.2f; a.lateral_mm=20.0f;
+        a.encoder_tick=a.progressed=a.entered=a.line_seen_tick=100;
+        a.encoder_frame=total_frame; a.last_l=110; a.last_r=126;
+        a.forward_counts=50u*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+        sensor_select(&s,8u);
+        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && l==110 && r==126);
+        assert(avoid_step(&a,102,-1,1,&s,&l,&r) && l==110 && r==126 && !a.completed);
+        assert(!avoid_step(&a,103,-1,1,&s,&l,&r) && a.completed==1);
     } else if (!strcmp(argv[1], "s7-cancel-bias")) {
         /* 中排无信号。中央单独见线时撤销回正偏置，右二一旦出现就恢复正常右转。 */
         avoid_t *a=&g_car.avoid;
