@@ -289,12 +289,12 @@
 #define AVOID_GAP_SPEED       95    /* 断线靠近时的基础轮令，按已标定车速换算。 */
 #define AVOID_GAP_CONFIRM_TICKS 5u  /* 连续丢线多少拍才允许断线接近 */
 #define AVOID_TRACK_MM        150u  /* 两侧轮胎中心距；原地转向还受轮胎滑动影响 */
-#define AVOID_OUT_MIN_RAD     0.94248f /* 54°，左绕时增加斜向前进量，缩短回正后的直行。 */
+#define AVOID_OUT_MIN_RAD     0.94248f /* 54°，保留已实测的左绕角下限，近障按实际测距加大角度。 */
 #define AVOID_LEG_MIN_RAD     1.04720f /* 60度：回切时确保有足够朝向原道的分量 */
 #define AVOID_RETURN_EXTRA_RAD 0.069813f /* 仅回切增加4度 */
 #define AVOID_LEG_MAX_RAD     1.36136f /* 78度：近距离起绕时的最大斜行角 */
 #define AVOID_OFFSET_MM        13u  /* 左转后起步约 13 mm，S4 继续走完斜边后再原地回正 */
-#define AVOID_SIDE_MM         240u  /* 线到障碍左缘100 + 半车宽85 + 55mm余量，给侧向扫掠留空间 */
+#define AVOID_SIDE_MM         240u  /* 目标横向位移，保留实车左绕轨迹；与 S5 的纯直行分开 */
 #define AVOID_APPROACH_GRACE_MS 500u /* 中央接线前额外允许的低速斜行时间 */
 #define AVOID_RETURN_EXTRA_MS (200u + AVOID_APPROACH_GRACE_MS)  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_MS。 */
 #define AVOID_BACK_TRIM_RAD 0.331613f /* 斜行补角由4度增加至19度，接线后立即结束 */
@@ -306,7 +306,7 @@
 #define AVOID_GAP_LANE_MM      22u  /* 跨过断线时原道约束更窄，避免贴着旁边的平行线走。 */
 #define AVOID_LANE_MM          35u  /* 回线时底盘中心和前排相对原直线的容许横向误差 */
 #define AVOID_VERIFY_MM        45u  /* 回线行程基准，普通验证取约一半，严格满足提前交接条件时取三分之一。 */
-#define AVOID_OBJECT_MM        20u  /* 用户估测：沿行驶方向约20mm；横向宽约300mm */
+#define AVOID_OBJECT_MM        30u  /* 沿前进方向厚 30 mm，参与左绕角计算。迎面宽 50 mm，供场地回放使用。 */
 #define AVOID_SONAR_AHEAD_MM    5u  /* 用户估测：探头正面位于车身中心前约5mm */
 #define AVOID_HALF_BODY_MM    105u  /* 按原车尾余量估算的半车长，可按实测调整 */
 /* S5 单独从回正后计量。侧扫只决定是否放行，不能自动加长直行。 */

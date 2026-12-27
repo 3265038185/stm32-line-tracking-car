@@ -96,7 +96,8 @@ static void sample_encoders(double dl, double dr)
 }
 
 /* 障碍近端固定在 x=790。厚度沿 x 方向，左侧边界为 y=edge。 */
-static double depth = 20, edge = 100, sensor_bias, sonar_angle;
+/* 实车障碍沿行驶方向长 30 mm，正面宽 50 mm。默认按黑线居中放置。 */
+static double depth = 30, edge = 25, right_edge = -25, sensor_bias, sonar_angle;
 static int echo_at(double ray)
 {
     int cm;
@@ -104,7 +105,7 @@ static int echo_at(double ray)
     for (cm = 2; cm <= 100; cm++) {
         double px = x + 5*cos(angle) + cm*10*cos(ray);
         double py = y + 5*sin(angle) + cm*10*sin(ray);
-        if (px >= 790 && px <= 790 + depth && py >= -150 && py <= edge) return (int)fmax(2, cm + sensor_bias);
+        if (px >= 790 && px <= 790 + depth && py >= right_edge && py <= edge) return (int)fmax(2, cm + sensor_bias);
     }
     return 0;  /* 无回波与没有新测量(-1)分开。 */
 }
@@ -115,12 +116,12 @@ static void obstacle_tick(double ds, double da, int *front, int *mid)
     double dx, dy;
     x += ds * cos(angle + da/2); y += ds * sin(angle + da/2);
     angle += da;
-    dx = fmax(0, fabs(x-790-depth/2)-depth/2); dy = fmax(0, fmax(y-edge,-150-y));
+    dx = fmax(0, fabs(x-790-depth/2)-depth/2); dy = fmax(0, fmax(y-edge,right_edge-y));
     if (hypot(dx,dy) < closest) closest = hypot(dx,dy);
     {
         /* 同时投影到赛道的两轴和车身的两轴，避免圆形近似漏掉转弯时的车角。 */
-        double w = depth*0.5, v = (edge+150.0)*0.5;
-        double cx=x-790.0-w, cy=y+150.0-v, c=cos(angle), t=sin(angle);
+        double w = depth*0.5, v = (edge-right_edge)*0.5;
+        double cx=x-790.0-w, cy=y-right_edge-v, c=cos(angle), t=sin(angle);
         double gap=fmax(fabs(cx)-w-105*fabs(c)-85*fabs(t),
                         fabs(cy)-v-105*fabs(t)-85*fabs(c));
         gap=fmax(gap,fabs(cx*c+cy*t)-105-w*fabs(c)-v*fabs(t));
@@ -233,6 +234,7 @@ int main(int argc, char **argv)
         if (argc != 12 && argc != 14 && argc != 18 && argc != 19) return 2;
         /* 依次为障碍物厚度、左侧边缘、回波偏差和舵机指向误差。 */
         if (argc >= 18) {
+            right_edge = -150.0;  /* 显式指定障碍尺寸的旧压力用例保留原有右边界。 */
             depth = atof(argv[14]); edge = atof(argv[15]); sensor_bias = atof(argv[16]);
             sonar_angle = atof(argv[17]) * 3.14159265 / 180.0;
             if (depth <= 0 || edge <= 0 || fabs(sensor_bias) > 50) return 2;
