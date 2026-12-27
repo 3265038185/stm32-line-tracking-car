@@ -333,7 +333,6 @@
  */
 #define AVOID_REJOIN_MASK     0x03  /* 定义编译期常量或宏 AVOID_REJOIN_MASK。 */
 #define AVOID_SEEK_SCAN_TURN  90    /* 找线阶段原地扫线差速 */
-#define AVOID_REJOIN_EARLY_RAD   0.175f /* 已核实中央、位姿和双轮行程时，约10度内让普通循迹接手。 */
 #define AVOID_REJOIN_ALIGNED_RAD 0.070f /* 约4度，前后排相隔120 mm时横向差约8.4 mm。 */
 #define AVOID_REJOIN_HANDOFF_RAD 0.18f  /* 定义编译期常量或宏 AVOID_REJOIN_HANDOFF_RAD。 */
 #endif /* __CAR_CONFIG_H */

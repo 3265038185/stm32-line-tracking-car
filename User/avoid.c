@@ -58,6 +58,7 @@ static void enter(avoid_t *a, avoid_state_t next, uint32_t now)  /* 接口用途
         a->side_clear = 0;  /* 清零或复位侧向离开确认。 */
     }
     a->entered = a->progressed = now;  /* 计算并保存a->entered。 */
+    a->back_center_seen = 0;  /* 切阶段时清除本次回线标志，不能带到下一次绕障。 */
     a->limit_check=a->limit_center_ticks=0;  /* 计算并保存上限复核标志。 */
     a->jump_frames = 0;  /* 清零或复位a->jump_frames。 */
     a->watched = 0;  /* 清零或复位a->watched。 */
@@ -191,6 +192,16 @@ static uint8_t original_line(avoid_t *a, const sensor_t *s, uint32_t mm)  /* 接
      * 单排证据不足以区分原线和旁边的平行线，因此不放宽。 */
     if (a->state==AVOID_SEEK) return 0;  /* 运行阶段等于接线复核时，返回0。 */
     return (uint8_t)(a->paired_mm >= SENSOR_ROW_GAP_MM && a->verified_mm >= SENSOR_ROW_GAP_MM);  /* 按接口类型返回(a->paired_mm >= SENSOR_ROW_GAP_MM && a->verified_mm >= SENSOR_ROW_GAP_MM)。 */
+}
+
+/* S7 找回原线后，当拍就由主循环计算轮速。统一在这里更新完成次数和交接时刻。 */
+static uint8_t finish_back(avoid_t *a, uint32_t now)
+{
+    ++a->completed;
+    enter(a, AVOID_NORMAL, now);
+    a->handoff_tick = now;
+    a->handoff_guard = 1;
+    return 0;
 }
 
 /* 主循环每拍询问避障是否接管。
@@ -412,6 +423,19 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
 
     /* 初次碰到最右路不能当作已回线。若已锁定原线且有双轮方向证据，
      * 后续短时右偏应接着纠偏，不能退回高速斜穿，尤其不能据此完成交接。 */
+    /* S7 从右向左扫过原道。中央只置位，左一、左二直接把本拍交给循迹。
+     * 不等车心压线、编码器角度归零或中排确认。右侧先碰线时不提前左转。
+     * 路面断线时起绕的特殊分支仍先辨别原道，避免误跟相邻线路。 */
+    if (a->state == AVOID_BACK && !a->confirm_from_gap) {
+        uint8_t bits = s->raw;
+        /* 沿用原有的原道投影范围来区别旁线。只看车头位置，不要求车身平行。 */
+        if ((bits == 4u || bits == 6u || bits == 12u || bits == 14u) &&
+            (a->stripe_state || a->limit_check ||
+             a->lateral_mm + SENSOR_ROW_GAP_MM * sinf(a->heading_rad) <= AVOID_LANE_MM + FRONT_PITCH_MM / 2))
+            a->back_center_seen = 1;
+        if (a->back_center_seen && (bits & 3u) && !(bits & 24u))
+            return finish_back(a, now);
+    }
     if (a->state == AVOID_BACK && s->raw && !(s->raw & 7u) &&
         !(a->signed_feedback == 3u && !a->confirm_from_gap && a->stripe_state &&
           now - a->line_seen_tick <= 400u / CONTROL_PERIOD_MS && fabsf(a->heading_rad) < 0.90f &&
@@ -450,10 +474,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 /* 掉帧复核只用前排，接线后中央连续见窄线四拍才交接。
                  * 相邻两探头同时见黑也能跟随，但丢掉中央就重新计数。 */
                 if (++a->centered >= 4u) {  /* 求出判断式，非零才执行分支。 */
-                    a->completed++;  /* a->completed加一。 */
-                    enter(a,AVOID_NORMAL,now);  /* 切换避障阶段，同时重置该段计时和里程基准。 */
-                    a->handoff_tick=now; a->handoff_guard=1;  /* 设置交接时刻，取值为当前控制拍，将交还循迹保护期置为1。 */
-                    return 0;  /* 返回0。 */
+                    return finish_back(a, now);
                 }
             } else a->centered=0;  /* 前面分支未命中，清零或复位居中确认。 */
             *left=65-correction; *right=65+correction;  /* 计算并保存左侧轮速目标，计算并保存右侧轮速目标。 */
@@ -642,20 +663,21 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         /* 超过预计轮程后继续低速找线。里程可能因打滑漂移，不能用预计横坐标
          * 否决前排连续读到的中央窄线。仅右侧、宽黑和全白均不能交接。 */
         if (a->limit_check) {  /* 上限复核标志非零时。 */
-            if (echo>0 && echo <= (int16_t)OBSTACLE_BRAKE_CM) return fail(a,"BLOCKED");  /* 所列条件同时成立时，记录"BLOCKED"并退出本次避障处理。 */
+back_limit:
+            /* 已经沿着原线前进又暂时全白，直接交给找线阶段。
+             * 不在 S7 先把两侧轮速置零等待一轮超时。 */
+            if (a->stripe_state && !s->raw && fabsf(a->heading_rad) < 0.30f)
+                goto seek_after_back;
             if (s->raw==4u || s->raw==6u || s->raw==12u) {  /* 任一条件成立时。 */
                 if (a->confirm_from_gap && !in_return_lane(a)) {
                     enter(a, AVOID_SEEK, now);  /* 断线后远处的平行线不能仅凭三拍中央见黑放行。 */
                     return 1;
                 }
                 if (++a->limit_center_ticks>=3u) {  /* 检查经过的节拍是否满足时间限制。 */
-                    a->completed++;  /* a->completed加一。 */
-                    enter(a,AVOID_NORMAL,now);  /* 切换避障阶段，同时重置该段计时和里程基准。 */
-                    a->handoff_tick=now; a->handoff_guard=1;  /* 设置交接时刻，取值为当前控制拍，将交还循迹保护期置为1。 */
-                    return 0;  /* 返回0。 */
+                    return finish_back(a, now);
                 }
                 /* Keep rolling while confirming the central stripe. */
-                if (mm < AVOID_BACK_LIMIT_MM && now-a->entered <= 14000u/CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */
+                if (a->stripe_state || (mm < AVOID_BACK_LIMIT_MM && now-a->entered <= 14000u/CONTROL_PERIOD_MS)) {
                     speed=65;  /* 设置前进速度目标，取值为65。 */
                     break;  /* 退出本层循环或选择结构。 */
                 }
@@ -692,12 +714,11 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         }
         /* 弯道的切线方向与避障前的直线不同。先看前排是否沿窄线
          * 连续走过一段距离；满足条件后按当前黑线交接，无需回到旧航向。
-         * 中排也压在内侧时缩短确认距离，断线路段则加长，排除短黑块。 */
+         * 断线时启动避障则单独验证，排除远处的平行线。 */
         {
             uint8_t central=s->raw==4u || s->raw==6u || s->raw==12u;  /* 计算并保存central。 */
             /* 中央窄线直接启动前排跟随，无需中排或预计位置确认。 */
             if (central) {  /* central非零时。 */
-                uint32_t needed=a->confirm_from_gap ? SENSOR_ROW_GAP_MM/2u : (AVOID_VERIFY_MM+1u)/2u;  /* 按条件选择两个候选值之一，写入needed。 */
                 uint32_t travel;  /* 声明累计轮程。 */
                 /* 进入仅前排模式后重新计算沿线行程，排除横穿时的旧脉冲。 */
                 if (!a->verifying) {  /* a->verifying为零时。 */
@@ -706,80 +727,40 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 }
                 a->last_seen_mm = mm;  /* 只登记前排居中时的里程；侧线和空白不能增加可信度。 */
                 travel=a->forward_counts*WHEEL_CIRCUMFERENCE_MM_Q/ENCODER_COUNTS_PER_WHEEL_REV;
-                /* 低速打滑和反转会让纯里程推算的横向偏差逐渐漂移。
-                 * 原道连续、已经接住中央窄线时，用前排线位小步修正漂移。
-                 * 断线路段仍要保持独立位姿核验，不能拿旁边的黑线自证回线。 */
-                /* 连续障碍之间可能没有足够长的匀速段用于轮向标定。
-                 * 此时只采信前排单独居中、两轮正走已有7个脉冲且接近平行的样本。
-                 * 估计修正本身不代表完成回线，停车距离上限依然有效。 */
-                if (!a->confirm_from_gap && a->stripe_state &&
-                    (a->signed_feedback == 3u || (s->raw == 4u && a->forward_counts >= 7u &&
-                     fabsf(a->heading_rad) < 0.25f && watched == 3u &&
-                     a->sign_l > 0 && a->sign_r > 0 &&
-                     now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS)) &&
-                    fabsf(a->heading_rad) < 0.65f && fabsf(a->lateral_mm) < 95.0f) {
-                    float observed = s->error * 0.15f - SENSOR_ROW_GAP_MM * sinf(a->heading_rad);
-                    float residual = observed - a->lateral_mm;
-                    if (residual > 0.65f) residual = 0.65f;
-                    if (residual < -0.65f) residual = -0.65f;
-                    a->lateral_mm += residual;
+                /* 中央见黑时不再根据航向角主动回正。若一直是单条直线，
+                 * 双轮在中央上前进 15 mm 后也可以平顺交接，无需等待出现左弯。
+                 * 左侧一旦见线，前面已经交接，不受这里的轮程条件影响。 */
+                if (!a->confirm_from_gap) {
+                    if (a->back_center_seen && travel >= AVOID_VERIFY_MM / 3u &&
+                        now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS)
+                        return finish_back(a, now);
+                    a->line_seen_tick = now;
+                    a->seen_error = 0;
+                    speed = AVOID_RETURN_EXTRA_SPEED + AVOID_BACK_SPEED_INCREMENT;
+                    break;
                 }
-                /* 这两种提前交接都要求中央单点、双轮已确认方向、最近有真实反馈。
-                 * 临时掉包可以保留已验证的记录，不能凭旧的车头位置提前放行。 */
-                if (s->raw == 4u && !a->confirm_from_gap && a->stripe_state &&
-                    a->signed_feedback == 3u && now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS) {
-                    if (travel >= AVOID_VERIFY_MM / 3u && fabsf(a->lateral_mm) <= 22.0f) {
-                        /* 已沿线走过 15 mm，车心离原线不超过 22 mm，允许约 10° 的余角。 */
-                        needed = AVOID_VERIFY_MM / 3u;
-                        handoff_angle = AVOID_REJOIN_EARLY_RAD;
-                    }
-                    /* 若轮程反推的前排位置也和中央探头一致，15 mm 即可交接。
-                     * 允许约 0.25 rad 的余角。前后排距 120 mm 对应横向约 30 mm，
-                     * 所以车心还须在两个探头间距内，不能只看中央一瞬间的读数。 */
-                    if (travel >= AVOID_VERIFY_MM / 3u && fabsf(a->lateral_mm) <= FRONT_PITCH_MM * 2u &&
-                        fabsf(a->lateral_mm + SENSOR_ROW_GAP_MM * sinf(a->heading_rad)) <= FRONT_PITCH_MM * 0.5f)
-                    {
-                        needed = AVOID_VERIFY_MM / 3u;
-                        handoff_angle = 0.25f;
-                    }
-                }
-                if (travel >= needed &&
-                    (a->signed_feedback != 3u || fabsf(a->heading_rad) <= handoff_angle) &&
-                    (a->confirm_from_gap ? in_return_lane(a) :
-                     (fabsf(a->lateral_mm) <= AVOID_LANE_MM || travel >= SENSOR_ROW_GAP_MM)) &&
-                    !(echo>0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {  /* 所列条件同时成立时。 */
-                    a->completed++;  /* a->completed加一。 */
-                    enter(a,AVOID_NORMAL,now);  /* 切换避障阶段，同时重置该段计时和里程基准。 */
-                    a->handoff_tick=now; a->handoff_guard=1;  /* 设置交接时刻，取值为当前控制拍，将交还循迹保护期置为1。 */
-                    return 0;  /* 返回0。 */
-                }
-                if ((fabsf(a->heading_rad)<0.95f || fabsf(a->lateral_mm)<=AVOID_LANE_MM) && (!a->stripe_state || fabsf(a->heading_rad)>=handoff_angle || a->confirm_from_gap)) {  /* 所列条件同时成立时。 */
-                    /* 用航向前馈消除回切角度，前排线位校正剩余误差。 */
-                    a->stripe_state=1;  /* 将回线候选锁存置为1。 */
-                    a->line_seen_tick=now; a->seen_error=s->error;  /* 设置黑线已检测标志时刻，取值为当前控制拍，设置已检测标志误差，取值为偏差。 */
-                    speed=107;  /* 前排压到线时底盘仍可能斜着，不能立刻清空转向。 */
-                    if (a->signed_feedback == 3u && !a->confirm_from_gap) {
-                        /* 斜向回线时，车速取沿线投影，航向纠偏与 sin(偏角) 成正比。
-                         * 使用同一系数跨过回中区，消除在 -0.32 rad 两侧反复切档。
-                         * 59 约为理想前探点增益 110 × 150 / (2 × 120) 的 86%，给轮胎滞后留余量。 */
-                        const float gain = 59.0f;
-                        speed = (int16_t)(110.0f * cosf(a->heading_rad));
-                        if (speed < 30) speed = 30;
-                        turn = (int16_t)(STEER_SIGN*s->error/3 - gain*sinf(a->heading_rad));
-                    } else turn=(int16_t)(STEER_SIGN*s->error/2);  /* 尚无双轮方向证据，按前排偏差回正。 */
-                    break;  /* 退出本层循环或选择结构。 */
+                if (travel >= SENSOR_ROW_GAP_MM / 2u && in_return_lane(a))
+                    return finish_back(a, now);
+                if (fabsf(a->heading_rad) < 0.95f || fabsf(a->lateral_mm) <= AVOID_LANE_MM) {
+                    a->stripe_state = 1;
+                    a->line_seen_tick = now;
+                    a->seen_error = s->error;
+                    speed = 107;
+                    turn = (int16_t)(STEER_SIGN * s->error / 2);
+                    break;
                 }
             } else {
-                /* 接近原道时，窄线可能在中央与相邻探头之间来回移动。
-                 * 左二、右二只保留上一段验证里程，不能增加它或触发提前交接。
-                 * 跑出预期车道、轮向不可靠或者反馈过期，放弃邻点带来的宽限。 */
+                /* 回线时车身还有夹角，前排已在线上，车心可能仍在原道外。
+                 * 中央短暂落到探头间隙，或移动到相邻一格时，保留已核实的轮程。
+                 * 只有中央重新见黑时才继续累计，两侧分叉或宽黑仍会清空记录。 */
                 uint8_t rolling = a->signed_feedback == 3u && !a->confirm_from_gap;
                 uint8_t adjacent = rolling && (s->raw == 2u || s->raw == 8u) &&
-                    fabsf(a->lateral_mm) <= AVOID_LANE_MM &&
+                    (fabsf(a->lateral_mm) <= AVOID_LANE_MM ||
+                     fabsf(a->lateral_mm + SENSOR_ROW_GAP_MM * sinf(a->heading_rad)) <= FRONT_PITCH_MM) &&
                     now - a->encoder_tick <= PACE_STALE_MS / CONTROL_PERIOD_MS;
                 uint32_t unseen = now - a->line_seen_tick; /* 空白持续时间，单位是控制拍。 */
                 uint8_t expired = rolling ?
-                    (fabsf(a->heading_rad) > 2.0f * AVOID_REJOIN_EARLY_RAD ||
+                    (fabsf(a->heading_rad) > 0.65f ||
                      mm - a->last_seen_mm > SENSOR_ROW_GAP_MM / 2u ||
                      unseen > 400u / CONTROL_PERIOD_MS) :
                     (fabsf(a->heading_rad) > AVOID_REJOIN_HANDOFF_RAD ||
@@ -796,10 +777,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 a->forward_counts * WHEEL_CIRCUMFERENCE_MM_Q >=
                     AVOID_VERIFY_MM * ENCODER_COUNTS_PER_WHEEL_REV &&
                 !(echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {
-                a->completed++;
-                enter(a,AVOID_NORMAL,now);
-                a->handoff_tick=now; a->handoff_guard=1;
-                return 0;
+                return finish_back(a, now);
             }
             if (!a->stripe_state || expired || (s->raw && !adjacent))
                     a->verifying = 0;
@@ -876,11 +854,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                     fabsf(angle) < handoff_angle &&
                     (a->confirm_from_gap || fabsf(a->lateral_mm) <= AVOID_LANE_MM)) {  /* 所列条件同时成立时。 */
                 if (a->confirm_from_gap) { enter(a,AVOID_SEEK,now); return 1; }  /* 断线上接近障碍标志非零时，切换避障阶段，同时重置该段计时和里程基准，返回1。 */
-                a->completed++;  /* a->completed加一。 */
-                enter(a,AVOID_NORMAL,now);  /* 切换避障阶段，同时重置该段计时和里程基准。 */
-                a->handoff_tick=now;  /* 设置交接时刻，取值为当前控制拍。 */
-                a->handoff_guard=1;  /* 将交还循迹保护期置为1。 */
-                return 0;  /* 返回0。 */
+                return finish_back(a, now);
             }
             /* 细线可能恰好夹在两探头之间。先轻扫向最近的可信线位，
              * 再执行原有限时搜索，避免长时间按同一个偏置行驶。 */
@@ -903,23 +877,8 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 } else turn = (int16_t)(-50.0f * sinf(angle) + trim);
                 break;
             }
-            if (now-a->line_seen_tick > 450u/CONTROL_PERIOD_MS && fabsf(angle)<0.30f) {  /* 所列条件同时成立时。 */
-                /* 同向、已锁线、反馈新鲜时，S7 到 S9 只切换验证方法。
-                 * 保留真实的最后见线时间，不因切阶段而增加盲走时间。 */
-                uint32_t seen = a->line_seen_tick;
-                uint8_t rolling = !a->return_near && !a->confirm_from_gap &&
-                    a->signed_feedback == 3u && last_l > 0 && last_r > 0 &&
-                    fabsf(a->lateral_mm) <= AVOID_LANE_MM &&
-                    now - a->encoder_tick <= PACE_STALE_MS / CONTROL_PERIOD_MS;
-                enter(a,AVOID_SEEK,now);
-                if (!rolling) return 1;
-                a->settling = 0;
-                a->line_seen_tick = seen;
-                a->saw_candidate = 1;
-                speed = 65;
-                turn = (int16_t)(-65.0f * angle);
-                break;
-            }
+            if (now - a->line_seen_tick > 450u / CONTROL_PERIOD_MS && fabsf(angle) < 0.30f)
+                goto seek_after_back;
             if (now-a->line_seen_tick > 700u/CONTROL_PERIOD_MS) { enter(a,AVOID_ALIGN,now); return 1; }  /* 检查经过的节拍是否满足时间限制，切换避障阶段，同时重置该段计时和里程基准，返回1。 */
             /* Rotate around the forward probe while the axle moves toward
              * the stripe. cos/sin avoid a singularity near a 90 degree entry. */
@@ -934,11 +893,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (mm >= fminf(AVOID_SIDE_MM + 230u,
                         AVOID_SIDE_MM / fmaxf(0.25f, sinf(inward_leg(a) + AVOID_RETURN_EXTRA_RAD)) + 100u)) {  /* 求出判断式，非零才执行分支。 */
             a->limit_check=1; a->limit_tick=now;  /* 将上限复核标志置为1，设置上限时刻，取值为当前控制拍。 */
-            if (mm < AVOID_BACK_LIMIT_MM && !(s->raw & 7u) && now-a->entered <= 14000u/CONTROL_PERIOD_MS) {  /* 所列条件同时成立时。 */
-                speed=AVOID_RETURN_EXTRA_SPEED + AVOID_BACK_SPEED_INCREMENT;  /* 计算并保存前进速度目标。 */
-                break;  /* 退出本层循环或选择结构。 */
-            }
-            return 1;  /* 返回1。 */
+            goto back_limit;  /* 同一拍处理当前探头，避免阶段切换插入一拍零速。 */
         }
         speed=AVOID_SPEED + AVOID_BACK_SPEED_INCREMENT;  /* 计算并保存前进速度目标。 */
         if (mm >= AVOID_SIDE_MM / 2u && a->lateral_mm <= 0) {  /* 所列条件同时成立时。 */
@@ -952,6 +907,25 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             speed=AVOID_RETURN_EXTRA_SPEED + AVOID_BACK_SPEED_INCREMENT;  /* 计算并保存前进速度目标。 */
         }
         break;  /* 退出本层循环或选择结构。 */
+
+seek_after_back:
+        {
+            /* 同向、已锁线、反馈新鲜时，S7 到 S9 只切换验证方法。
+             * 保留真实的最后见线时间，不因切阶段而增加盲走时间。 */
+            uint32_t seen = a->line_seen_tick;
+            uint8_t rolling = !a->return_near && !a->confirm_from_gap &&
+                a->signed_feedback == 3u && last_l > 0 && last_r > 0 &&
+                fabsf(a->lateral_mm) <= AVOID_LANE_MM &&
+                now - a->encoder_tick <= PACE_STALE_MS / CONTROL_PERIOD_MS;
+            enter(a,AVOID_SEEK,now);
+            if (!rolling) return 1;
+            a->settling = 0;
+            a->line_seen_tick = seen;
+            a->saw_candidate = 1;
+            speed = 65;
+            turn = (int16_t)(-65.0f * a->heading_rad);
+            break;
+        }
     case AVOID_SEEK:  /* 处理接线复核。 */
         {
             uint8_t bits=s->raw & 31u;  /* 计算并保存本拍黑线位。 */
@@ -1130,7 +1104,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (drop > 8 && drop <= 16) turn = (last_r + turn) / 2;
     }
     /* 直行时左轮行程偏大就略减左轮、加右轮，限制无线段的航向漂移。 */
-    if (speed && !(a->state==AVOID_BACK && a->stripe_state) && a->state != AVOID_SEEK && a->state != AVOID_PARALLEL) {  /* 所列条件同时成立时。 */
+    if (speed && !(a->state==AVOID_BACK && (a->stripe_state || a->back_center_seen)) && a->state != AVOID_SEEK && a->state != AVOID_PARALLEL) {  /* 所列条件同时成立时。 */
         turn = (int16_t)(((int32_t)dl - (int32_t)dr) / 12);  /* 计算并保存避障半差速。 */
         /* 旁通开始时两轮虽已同速，车头仍可能带着前一段的右转惯性。
          * 相对里程只能修正新偏差，需另用累计航向消除原有偏角。 */
@@ -1140,7 +1114,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         if (turn < -18) turn = -18;  /* 求出判断式，非零才执行分支，计算并保存避障半差速。 */
     }
     /* 中央或左侧见线后优先按实测线位纠偏，不再跟随入射航向。 */
-    if (a->state == AVOID_BACK && speed && !a->stripe_state && !a->confirm_from_gap &&
+    if (a->state == AVOID_BACK && speed && !a->stripe_state && !a->back_center_seen && !a->confirm_from_gap &&
         !a->limit_check && !a->return_near && !(s->raw & 7u) &&
         mm >= AVOID_BACK_TRIM_MM && a->heading_rad < -0.5f) {  /* 所列条件同时成立时。 */
         /* 保持 S6 转好的方向，去掉斜行中途的额外右扭。 */
@@ -1160,7 +1134,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
     }
     /* 前排已锁定窄线时，按同一比例提高速度和差速，保持沿线回正的曲率。
      * 低速底盘最多补偿 33%，速度较高时逐渐降低，避免一次取样跨过窄线。 */
-    if (a->state == AVOID_BACK && a->stripe_state && !a->limit_check &&
+    if (a->state == AVOID_BACK && a->stripe_state && !a->back_center_seen && !a->limit_check &&
         !a->confirm_from_gap && !a->return_near && a->signed_feedback == 3u &&
         a->drive_gain && speed > 0 && now - a->encoder_tick <= 150u / CONTROL_PERIOD_MS) {
         if (s->raw == 2u || s->raw == 4u || s->raw == 6u || s->raw == 8u || s->raw == 12u) {

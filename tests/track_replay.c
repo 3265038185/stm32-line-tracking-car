@@ -226,14 +226,15 @@ static void obstacle_course(int gap, int no_exit, int extra_lines)  /* 接口用
             }
         }
         if (completed != g_car.avoid.completed) {  /* completed不等于g_car.avoid.completed时。 */
-            assert(!no_exit && fabs(y) < 25 && cos(yaw) > 0.95);  /* 校验模拟结果，不满足条件时报告失败。 */
+            /* 交接看车头。车心和车头相隔 120 mm，车心到达这段线后再核对姿态。 */
+            assert(!no_exit && front);
             assert(wheel[0]>0 && wheel[1]>0);  /* 校验模拟结果，不满足条件时报告失败。 */
-            if (obstacle_target==1) follow_until=x+300;  /* obstacle_target等于1时，计算并保存follow_until。 */
+            follow_until = x + 300;
         }
-        if (follow_until) {  /* follow_until非零时。 */
+        if (follow_until && x >= follow_until - 50 && x < follow_until) {
             if (g_car.avoid.state!=AVOID_NORMAL || fabs(y)>=25)  /* 任一条件成立时。 */
                 fprintf(stderr,"after handoff tick=%d x=%.1f y=%.1f yaw=%.2f state=%u\n",tick,x,y,yaw,g_car.avoid.state);  /* 调用 fprintf。 */
-            assert(g_car.avoid.state==AVOID_NORMAL && fabs(y)<25);  /* 校验模拟结果，不满足条件时报告失败。 */
+            assert(g_car.avoid.state==AVOID_NORMAL && fabs(y)<25 && cos(yaw)>0.95);
         }
         if (g_car.avoid.state == AVOID_GAP_APPROACH) crossed_gap = 1;  /* 运行阶段等于断线接近时，将crossed_gap置为1。 */
         if (no_exit && g_car.avoid.state == AVOID_FAILED) {  /* 所列条件同时成立时。 */
@@ -627,6 +628,10 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             sensor_select(&s,16u);  /* 从当前位图计算线位、偏差和丢线标志。 */
             assert(avoid_step(&trial,100,-1,1,&s,&l,&r) && !trial.stripe_state && l==r && l>0);  /* 校验模拟结果，不满足条件时报告失败。 */
             sensor_select(&s,(uint8_t)t);  /* 从当前位图计算线位、偏差和丢线标志。 */
+            if (t==6u) {  /* 中央和左二同时见线，当拍即可接管。 */
+                assert(!avoid_step(&trial,101,-1,1,&s,&l,&r) && trial.completed==1);
+                continue;
+            }
             if (!(t & 3u)) {  /* 按位检查指定信号，依据结果决定是否执行。 */
                 assert(avoid_step(&trial,101,-1,1,&s,&l,&r) && !trial.stripe_state && l==r && l>0);  /* 校验模拟结果，不满足条件时报告失败。 */
                 continue;  /* 跳过本轮剩余工作。 */
@@ -634,7 +639,10 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             assert(avoid_step(&trial,101,-1,1,&s,&l,&r) && trial.stripe_state && r>l);  /* 校验模拟结果，不满足条件时报告失败。 */
             trial.heading_rad=0; trial.lateral_mm=0;  /* 清零或复位相对原道的航向角，清零或复位相对原道的横向距离。 */
             sensor_select(&s,4u);  /* 从当前位图计算线位、偏差和丢线标志。 */
-            assert(!avoid_step(&trial,102,-1,1,&s,&l,&r));  /* 校验模拟结果，不满足条件时报告失败。 */
+            /* 此时只有中央，先记录。下一拍左一见黑，立即用普通循迹。 */
+            assert(avoid_step(&trial,102,-1,1,&s,&l,&r) && trial.back_center_seen);
+            sensor_select(&s,1u);
+            assert(!avoid_step(&trial,103,-1,1,&s,&l,&r));
             assert(trial.state==AVOID_NORMAL && trial.completed==1 && trial.handoff_guard);  /* 校验模拟结果，不满足条件时报告失败。 */
         }
         {
@@ -1205,8 +1213,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(a.coast_r_mm==0.0f && fabsf(a.heading_rad-1.0f)<0.001f);
     } else if (!strcmp(argv[1], "s7-tilted") || !strcmp(argv[1], "s7-tilted-stale") ||
                !strcmp(argv[1], "s7-tilted-no-side")) {
-        /* 相同的斜穿序列，必须同时满足右侧起始、临近原线和新鲜的姿态回包。
-         * 允许中途漏一帧。只启动回正，不在这里宣布已恢复普通循迹。 */
+        /* 车身仍斜约 69°，中央出现后有一拍全白。左二出现时就应交还循迹，
+         * 与起初有没有扫到右一、轮程是否已经刷新无关。 */
         avoid_t a; sensor_t s={0}; int16_t l, r;
         int fresh = strcmp(argv[1],"s7-tilted-stale") != 0;
         int side = strcmp(argv[1],"s7-tilted-no-side") != 0;
@@ -1217,15 +1225,19 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         a.encoder_tick=a.progressed=a.entered=100; a.encoder_frame=total_frame;
         a.pose_l=a.pose_r=1100;
         s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=1100;
-        for(j=side?0:1;j<sizeof pattern;j++) {
+        for(j=side?0:1;j<=4;j++) {
             sensor_select(&s,pattern[j]);
-            if (j==5 && fresh) ++total_frame;
-            assert(avoid_step(&a,113+j,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
-            assert(a.stripe_state==(j==5 && fresh && side));
+            if (j==4 && fresh) ++total_frame;
+            if (j==4) {
+                assert(!avoid_step(&a,113+j,-1,1,&s,&l,&r) && a.completed==1);
+                assert(a.state==AVOID_NORMAL && a.handoff_tick==113+j && !a.back_center_seen);
+            } else {
+                assert(avoid_step(&a,113+j,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+                assert(a.back_center_seen==(j>=2));
+            }
         }
     } else if (!strcmp(argv[1], "s7-thin-sweep")) {
-        /* 前排在两个采样时刻依次读到右二加中央、中央加左二。开始记录
-         * 时轮程不足 80 mm 仍须观察，期间不能因为看到右侧就结束回线。 */
+        /* 右侧不能单独交接，中央和左二在同一拍见黑也可以交接。 */
         unsigned i, n;
         for (i=0; i<5; ++i) {
             uint8_t shape[5]={16u,24u,12u,6u,3u};
@@ -1242,17 +1254,20 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
                 uint32_t pulses=(i==4 || n<2) ? 800u : 1100u;
                 s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=pulses;
                 sensor_select(&s,shape[n]);
+                if (n==3 && i!=3) {
+                    assert(!avoid_step(&a,101+n,-1,1,&s,&l,&r));
+                    assert(a.completed==1 && a.state==AVOID_NORMAL);
+                    break;
+                }
                 assert(avoid_step(&a,101+n,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
-                assert(!!a.stripe_state==(i==0 && n==4));
+                if (n==2) assert(a.back_center_seen==(i!=2 && i!=3));
             }
         }
     } else if (!strcmp(argv[1], "s7-wide-sweep") || !strcmp(argv[1], "s7-parallel-sweep") ||
                !strcmp(argv[1], "s7-old-sweep") || !strcmp(argv[1], "s7-cross-sweep") ||
                !strcmp(argv[1], "s7-near-sweep") || !strcmp(argv[1], "s7-split-sweep")) {
-        /* 斜穿原道时车头中心横向偏移 = 横向位置 + 120 * sin(-1.20)。
-         * 145 mm 时车头偏 33 mm，仍在原来的 35 mm 容差内。看到左二可以先回正。
-         * 149 mm 时车头偏 37 mm，最左探头偏 48 mm。这个位置只能用附加的
-         * 右侧→中央三路→左侧序列辅助回正。两种情况都不能直接宣布回线完成。 */
+        /* 单独中央或中间三路连续黑都可置位。两端分开的黑线、全黑不置位。
+         * 左一到达时不重新核对是否已回正。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;
         int near_lane=!strcmp(argv[1],"s7-near-sweep");
         int wide=!strcmp(argv[1],"s7-wide-sweep");
@@ -1274,8 +1289,13 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         if (wide) assert(a.sweep_line_phase==2u);
         if (!strcmp(argv[1],"s7-old-sweep")) a.sweep_line_tick=60;  /* 模拟右侧信号已过期。 */
         sensor_select(&s,1);
-        assert(avoid_step(&a,103,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
-        assert(a.stripe_state==(wide || near_lane));
+        if (middle==14u || middle==4u) {
+            assert(a.back_center_seen);
+            assert(!avoid_step(&a,103,-1,1,&s,&l,&r) && a.completed==1 && a.state==AVOID_NORMAL);
+        } else {
+            assert(!a.back_center_seen);
+            assert(avoid_step(&a,103,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
+        }
     } else if (!strcmp(argv[1], "gap-paired")) {
         /* 低速越过一段短白缝，1.8 秒后仍在同一排距内。只给两排一致的窄线放行。
          * 另测左右冲突、旧回包、穿过一排距、宽黑及已经偏出原车道。 */
@@ -1303,7 +1323,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             }
         }
     } else if (!strcmp(argv[1], "s7-verified")) {
-        /* 探头与轮程估计要一致。中央连续见线且投影吻合时，15 mm 即可交接。 */
+        /* 持续中央见线的直道分支不限制车身角度，仍只累计真实前进的轮程。 */
         unsigned i;
         for (i=0; i<6; ++i) {
             avoid_t a; sensor_t s={0}; int16_t l,r;
@@ -1315,7 +1335,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             a.forward_counts=(i==1 ? 10u : 16u)*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
             a.confirm_from_gap=i==5; mid_valid=mid_mask=0;
             sensor_select(&s,i==3 ? 8u : 4u);
-            if (i==0) assert(!avoid_step(&a,101,-1,1,&s,&l,&r) && a.completed==1 && a.handoff_guard);
+            if (i==0 || i==2 || i==4) assert(!avoid_step(&a,101,-1,1,&s,&l,&r) && a.completed==1 && a.handoff_guard);
             else assert(avoid_step(&a,101,-1,1,&s,&l,&r) && !a.completed && a.state==AVOID_BACK);
         }
     } else if (!strcmp(argv[1], "s7-neighbor")) {

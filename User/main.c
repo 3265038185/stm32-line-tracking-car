@@ -1067,6 +1067,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
          g_car.avoid.ahead || echo > 0)) {  /* 所列条件同时成立时。 */
         sensor_t raw_line = g_car.sensor;  /* 设置原始值黑线，取值为探头。 */
 
+        uint8_t from_back = g_car.avoid.state == AVOID_BACK;
         uint8_t entering = g_car.avoid.state == AVOID_NORMAL;  /* 计算并保存entering。 */
         uint8_t eligible = !corner && !crossing && !wide && !exit_guard &&
             ((centered_ticks >= 4u && (physical_mask == 4u ||
@@ -1082,9 +1083,14 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
               * 中排有没有数据都允许启动直线绕障，避免中排未接时完全不能绕。 */
              ((physical_mask == 6u || physical_mask == 12u) &&
               output_left > 0 && output_right > 0));  /* 计算并保存eligible。 */
-        /* S7 已沿中央线验证时直接用本拍右二，不再等多数滤波多走一拍。 */
-        if (g_car.avoid.state == AVOID_BACK && g_car.avoid.verifying && front_sample_now == 8u)
-            physical_mask = 8u;
+        if (from_back && !g_car.avoid.confirm_from_gap) {
+            /* 斜着切回原道时，左二可能只亮一拍。用本拍的先后次序，不等多数滤波。 */
+            uint8_t f = front_sample_now;
+            if (f == 4u || f == 6u || f == 12u || f == 14u ||
+                (g_car.avoid.back_center_seen && (f & 3u) && !(f & 24u)) ||
+                (g_car.avoid.verifying && f == 8u))
+                physical_mask = f;
+        }
         sensor_select(&raw_line, physical_mask);  /* 从当前位图计算线位、偏差和丢线标志。 */
         /* 正前方新近障回波可直接进入双回波确认，不依赖前中排线型。
          * 远距离无线段接近仍使用上面的路线判据。 */
@@ -1189,11 +1195,15 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             rejoining = g_car.avoid.handoff_guard == AVOID_GAP_GUARD;
             /* 起绕前可能还锁着上一个弯，回线后不能沿用旧弯的方向和计时。 */
             if (!rejoining && g_car.avoid.completed && g_car.avoid.handoff_guard) {
+                /* 中央与左侧同时压线时，交接当拍由左侧决定转向，避免中央稀释偏差。 */
+                if (from_back && (physical_mask & 3u) && !(physical_mask & 24u))
+                    physical_mask &= 3u;
                 corner = corner_candidate = branch_lock = exit_guard = 0;
                 g_car.pace.trim_ticks = g_car.pace.edge_ticks = 0;
-                /* 若道路限速比内侧纠偏的目标还低，直接交给原有的限速器。
+                /* S7 直接交给前排循迹，跳过按旧航向回正的过渡。
+                 * 若道路限速比内侧纠偏的目标还低，直接交给原有的限速器。
                  * 两套斜坡叠加会压低差速，车头在探头间的白缝中停留过久。 */
-                if (previous_left > 0 && previous_right > 0 && (raw_line.raw & 4u) &&
+                if (!from_back && previous_left > 0 && previous_right > 0 && (raw_line.raw & 4u) &&
                     ramp_room) {
                     join_ticks = 1500u / CONTROL_PERIOD_MS;
                     join_start = g_car.odom.distance_mm;
