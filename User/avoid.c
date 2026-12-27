@@ -45,7 +45,6 @@ static void enter(avoid_t *a, avoid_state_t next, uint32_t now)  /* 接口用途
         a->start_r = (uint32_t)at8236_encoder_total(AT8236_CH_FR);  /* 计算并保存起点右。 */
     }
     a->sweep_line_phase = 0;  /* 不跨避障阶段拼接两段黑线。 */
-    a->back_right_ticks = 0;
     a->coast_r_mm = 0.0f;  /* 不把换向前的惯性带入下一阶段。 */
     a->state = next;  /* 设置运行阶段，取值为下一避障阶段。 */
 #if SERVO_ENABLE && SERVO_AVOID_LOOK_ENABLE  /* 编译时选择对应实现。 */
@@ -640,9 +639,6 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
         break;  /* 退出本层循环或选择结构。 */
     }
     case AVOID_BACK:
-        /* 未压到原线时的右二可能只是横穿，不能给接弯计数。 */
-        if (s->raw != 8u || !a->stripe_state || !a->verifying || a->limit_check)
-            a->back_right_ticks = 0;
         /* 超过预计轮程后继续低速找线。里程可能因打滑漂移，不能用预计横坐标
          * 否决前排连续读到的中央窄线。仅右侧、宽黑和全白均不能交接。 */
         if (a->limit_check) {  /* 上限复核标志非零时。 */
@@ -792,19 +788,9 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 /* 右弯紧挨障碍时，前排先稳定跟住中央，再移到右二。
              * 与刚回线时只有右侧碰线不同，必须已沿中央线前进且车心已接近原道。
              * 允许交给正常循迹接弯，避免继续按旧直线回正，越过右弯。 */
-            /* 已跟住中央后，短暂擦到右二时沿用上拍前进轮令。不能用
-             * 右二的一拍去反向纠偏，也不把这几拍计作新的中央证据。 */
+            /* 其余回线条件已满足时，右二第一拍就交接，不再保持旧轮令。 */
             if (adjacent && a->stripe_state && a->verifying && !expired &&
-                s->raw == 8u && !a->return_near && last_l > 0 && last_r > 0 &&
-                !(echo > 0 && echo <= (int16_t)OBSTACLE_BRAKE_CM)) {
-                if (a->back_right_ticks < 3u) ++a->back_right_ticks;
-                if (a->back_right_ticks < 3u) {
-                    *left = a->last_l = last_l;
-                    *right = a->last_r = last_r;
-                    return 1;
-                }
-            } else a->back_right_ticks = 0;
-            if (a->back_right_ticks >= 3u &&
+                last_l > 0 && last_r > 0 &&
                 s->raw == 8u && a->heading_rad < 0.0f && a->heading_rad >= -0.35f &&
                 fabsf(a->lateral_mm) <= 24.0f && !a->return_near &&
                 a->forward_counts * WHEEL_CIRCUMFERENCE_MM_Q >=
@@ -1015,8 +1001,8 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                 /* 短暂移到相邻一格时保持滚动，不在原地连续左右换向。
                  * 用最后一次中央命中的时间，防止侧路或全白无限续期。 */
                 a->verify_blank = 1u;
-                speed = AVOID_RETURN_EXTRA_SPEED;
-                turn = (int16_t)(STEER_SIGN * (bits ? s->error : a->seen_error) * 55 / 100);
+                speed = AVOID_VERIFY_SPEED;
+                turn = (int16_t)(STEER_SIGN * (bits ? s->error : a->seen_error) * 70 / 100);
                 break;
             }
             if (front) {  /* 前排非零时。 */
@@ -1057,7 +1043,7 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
             /* 见线后主动按实际黑线纠偏，不再按入段编码器航向直走。 */
             if (front) {  /* 前排非零时。 */
                 turn=STEER_SIGN * s->error * 3 / 4;  /* 计算并保存避障半差速。 */
-                speed=verify ? AVOID_RETURN_EXTRA_SPEED : 65;  /* 已对准时提高确认段速度。 */
+                speed=verify ? AVOID_VERIFY_SPEED : 65;  /* 已对准时提高确认段速度。 */
                 if (s->error<=-100 || s->error>=100) {  /* 任一条件成立时。 */
                     speed=0;  /* 清零或复位前进速度目标。 */
                     turn=s->error<0 ? AVOID_PIVOT_SPEED : -AVOID_PIVOT_SPEED;  /* 设置避障半差速，取值为按条件选择两个候选值之一。 */
@@ -1070,8 +1056,10 @@ uint8_t avoid_step(avoid_t *a, uint32_t now, int16_t echo, uint8_t eligible,
                                   a->seen_error * 0.15f / SENSOR_ROW_GAP_MM;  /* 计算并保存remaining。 */
                 if (++a->acquire_missing < 15u && fabsf(remaining)>0.02f)  /* 所列条件同时成立时。 */
                     turn=remaining>0 ? 90 : -90;  /* 设置避障半差速，取值为按条件选择两个候选值之一。 */
-                else a->rejoin=REJOIN_FIND;  /* 前面分支未命中，设置重新接线子状态，取值为REJOIN_FIND。 */
-            } else {  /* 前面分支未命中。 */
+                else a->rejoin=REJOIN_FIND;
+            }
+            /* 对正后若本拍切回寻线，立即给出前进轮令，避免空掉一拍。 */
+            if (!front && a->rejoin==REJOIN_FIND) {
                 speed=65;  /* 设置前进速度目标，取值为65。 */
                 turn=(int16_t)(-a->lateral_mm-120.0f*a->heading_rad);  /* 计算并保存避障半差速。 */
                 if (turn>35) turn=35;  /* 避障半差速超过35时，设置避障半差速，取值为35。 */

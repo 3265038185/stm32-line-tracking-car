@@ -577,11 +577,13 @@ static int16_t ramp_wheel(int16_t current, int16_t goal, int8_t direction,
 {
     int16_t rise = OUTPUT_RAMP_ACCEL;  /* 设置上升沿，取值为OUTPUT_RAMP_ACCEL。 */
     int16_t fall = OUTPUT_RAMP_DECEL;  /* 设置下降沿，取值为OUTPUT_RAMP_DECEL。 */
+    if (!corner && current >= 0 && goal == TRACK_REFERENCE_SPEED)
+        rise = PACE_CRUISE_STEP;
     if (current < 0 && goal > 0) rise = rolling ? 18 : 12;  /* 所列条件同时成立时，设置上升沿，取值为按条件选择两个候选值之一。 */
     else if (corner) rise += 2;  /* 前面分支未命中，急弯锁定方向非零时，上升沿累加右侧增量。 */
     if (corner == direction && branch) fall = BRANCH_INNER_STEP;  /* 所列条件同时成立时，设置下降沿，取值为BRANCH_INNER_STEP。 */
     if (connector && !corner && current > TRACK_REFERENCE_SPEED) fall = 16;  /* 所列条件同时成立时，设置下降沿，取值为16。 */
-    if (road_side & (direction < 0 ? 3u : 24u)) fall = 14;  /* 按位检查指定信号，依据结果决定是否执行，设置下降沿，取值为14。 */
+    if (road_side & (direction < 0 ? 3u : 24u)) fall = connector ? 18 : 14;  /* 环岛后的直角弯加快内轮收速，其他路段保留原步长。 */
     return approach_command(current, goal, rise, fall);  /* 返回按每拍升降幅度向目标靠近。 */
 }
 
@@ -656,7 +658,6 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     enum { JOIN_SIDE_SPEED = 215 };  /* 内侧单路纠偏时的平均轮令目标。 */
     /* 车速标定很高时，直接用原有道路限速曲线，避免出口来不及对线。 */
     uint8_t ramp_room = g_car.pace.gain_milli * JOIN_SIDE_SPEED <= PACE_ROAD_MM_S * 1000u;
-    static uint8_t join_side_ticks; /* 单独右二须持续出现才开始修正。 */
     static uint8_t join_ticks;
     static int16_t join_trim;  /* 以车速的千分数记录交接时还需保留的差速。 */
     static uint32_t join_start;
@@ -670,7 +671,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
     static uint32_t missing_since = 0;  /* 清零或复位开始丢线的节拍。 */
     static uint8_t wide = 0;  /* 清零或复位宽黑区标志。 */
     static int8_t corner = 0, corner_candidate = 0;  /* 计算并保存急弯锁定方向。 */
-    enum { ROAD_DIFF_PERCENT = 125 };  /* 指定编译期使用的常数值。 */
+    enum { ROAD_DIFF_PERCENT = 155 };  /* 指定编译期使用的常数值。 */
     static uint8_t corner_count = 0, corner_center = 0;  /* 计算并保存连续急弯证据。 */
     static uint32_t corner_since = 0;  /* 清零或复位开始急弯的节拍。 */
     static uint8_t gap_memory_valid;  /* 跨调用保留gap_memory_valid。 */
@@ -1081,6 +1082,9 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
               * 中排有没有数据都允许启动直线绕障，避免中排未接时完全不能绕。 */
              ((physical_mask == 6u || physical_mask == 12u) &&
               output_left > 0 && output_right > 0));  /* 计算并保存eligible。 */
+        /* S7 已沿中央线验证时直接用本拍右二，不再等多数滤波多走一拍。 */
+        if (g_car.avoid.state == AVOID_BACK && g_car.avoid.verifying && front_sample_now == 8u)
+            physical_mask = 8u;
         sensor_select(&raw_line, physical_mask);  /* 从当前位图计算线位、偏差和丢线标志。 */
         /* 正前方新近障回波可直接进入双回波确认，不依赖前中排线型。
          * 远距离无线段接近仍使用上面的路线判据。 */
@@ -1175,7 +1179,8 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             } else update_oled_if_due(raw_line.error, g_car.pace.left, g_car.pace.right);  /* 屏幕显示换算后的实际指令。 */
             return;  /* 结束本次调用，控制权交还调用者。 */
         }
-        if (!entering && g_car.avoid.handoff_guard) {  /* 所列条件同时成立时。 */
+        if (!entering) {
+            /* 接近障碍的确认被撤销时同样接续实发轮令，不能沿用 avoid_step 清零的临时值。 */
             /* 避障基础轮令还没乘低速补偿。交接时同时对齐斜坡和上一拍参照，
              * 否则撤掉助力的一拍，两侧会一起降速，再从较低的速度重新爬升。 */
             output_left = previous_left = g_car.pace.left;
@@ -1183,14 +1188,13 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             /* S7/S9 已经确认回线，本拍交给普通循迹。只让断线接近保留过渡。 */
             rejoining = g_car.avoid.handoff_guard == AVOID_GAP_GUARD;
             /* 起绕前可能还锁着上一个弯，回线后不能沿用旧弯的方向和计时。 */
-            if (!rejoining && g_car.avoid.completed) {
+            if (!rejoining && g_car.avoid.completed && g_car.avoid.handoff_guard) {
                 corner = corner_candidate = branch_lock = exit_guard = 0;
                 g_car.pace.trim_ticks = g_car.pace.edge_ticks = 0;
                 /* 若道路限速比内侧纠偏的目标还低，直接交给原有的限速器。
                  * 两套斜坡叠加会压低差速，车头在探头间的白缝中停留过久。 */
                 if (previous_left > 0 && previous_right > 0 && (raw_line.raw & 4u) &&
                     ramp_room) {
-                    join_side_ticks = 0;
                     join_ticks = 1500u / CONTROL_PERIOD_MS;
                     join_start = g_car.odom.distance_mm;
                     /* 车头居中时仍有航向误差。半差速/车速约为 -轮距×航向角/(2×前探距)。
@@ -1911,12 +1915,12 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             }
         } else if (crossing) {  /* 前面分支未命中，正在穿越交点非零时。 */
             if (route == UPPER_OUT || route == RETURN_X) {  /* 任一条件成立时。 */
-                /* 中央直行时将285到228的变化分到六拍。轻微斜入时每拍收20，
+                /* 直道提速后，在直穿期间逐拍衔接小圈速度。轻微斜入时每拍收20，
                  * 能在入口识别的前六拍拉齐两轮。偏差大或出口急需回正时仍用30。 */
                 int16_t change = 30;
                 if (previous_left >= SMALL_LOOP_SPEED && previous_right >= SMALL_LOOP_SPEED &&
                     abs_i16(previous_left - previous_right) <= 20)
-                    change = 10;
+                    change = 18;  /* 用直穿的几拍衔接 360 与 228，避免入小圈最后一拍骤降。 */
                 else if (route == UPPER_OUT &&
                          abs_i16(previous_left - SMALL_LOOP_SPEED) <= 6 * CROSS_TURN_STEP &&
                          abs_i16(previous_right - SMALL_LOOP_SPEED) <= 6 * CROSS_TURN_STEP)
@@ -2143,7 +2147,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                         /* 普通弯增加25%轮差，保留内轮前进量，避免靠锁死内轮拐弯。 */
                         rolling_corner = 1;  /* 将普通弯滚动转向置为1。 */
                         steer = steer * ROAD_DIFF_PERCENT / 100;  /* 计算并保存左右轮半差速。 */
-                        if (steer > base - 40) base = steer + 40;  /* 求出判断式，非零才执行分支，计算并保存左右轮平均速度目标。 */
+                        if (steer > base - ROAD_INNER_MIN) base = steer + ROAD_INNER_MIN;  /* 求出判断式，非零才执行分支，计算并保存左右轮平均速度目标。 */
                         if (physical_mask & 8u) steer = -steer;  /* 按位检查指定信号，依据结果决定是否执行，计算并保存左右轮半差速。 */
                     }
                 } else if ((mask & 4u) && !(mask & 17u)) { base=ARC_INNER_MIN; steer=0; }  /* 前面分支未命中，所列条件同时成立时，设置左右轮平均速度目标，取值为ARC_INNER_MIN，清零或复位左右轮半差速。 */
@@ -2155,7 +2159,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                     corner = g_car.sensor.error < 0 ? -1 : 1;  /* 设置急弯锁定方向，取值为按条件选择两个候选值之一。 */
                     direction = corner;  /* 设置最近纠偏方向，取值为急弯锁定方向。 */
                     steer = -corner * (abs_i16(g_car.sensor.error) <= 100 ?
-                                      CENTER_APPROACH_STEER : (on_loop ? PIVOT_TURN_SPEED : 92));  /* 按条件选择两个候选值之一，写入左右轮半差速。 */
+                                      CENTER_APPROACH_STEER : (on_loop ? PIVOT_TURN_SPEED : (road_curve && route != RETURN_X ? 105 : 92)));  /* 按条件选择两个候选值之一，写入左右轮半差速。 */
                 }
             } else if (leaving_entry || g_control_ticks - corner_since < LOWER_ROLL_TICKS ||
                        (route == LOWER_OUT && g_car.pace.valid_motion &&
@@ -2433,7 +2437,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             target = TRACK_REFERENCE_SPEED + 35;  /* 计算并保存本阶段目标值。 */
             break;  /* 退出本层循环或选择结构。 */
         case ZONE_CORNER:  /* 处理ZONE_CORNER。 */
-            target = rolling_corner ? 330 : CORNER_WHEEL_LIMIT;  /* 设置本阶段目标值，取值为按条件选择两个候选值之一。 */
+            target = rolling_corner ? 380 : (road_curve && route != RETURN_X ? 320 : CORNER_WHEEL_LIMIT);  /* 设置本阶段目标值，取值为按条件选择两个候选值之一。 */
             break;  /* 退出本层循环或选择结构。 */
         default:  /* 处理未列出的取值。 */
             break;  /* 退出本层循环或选择结构。 */
@@ -2501,7 +2505,7 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
              ((zone == ZONE_CRUISE || zone == ZONE_CORNER) &&
               route != LOWER_FIRST && route != LOWER_CLEAR && route != LOWER_IN))) {  /* 所列条件同时成立时。 */
             int16_t extra = line_turn_ramp(physical_mask, g_control_ticks);  /* 随偏差持续时间增加纠偏力度，写入extra。 */
-            int16_t limit = corner ? CORNER_WHEEL_LIMIT : TRACK_SPEED_LIMIT;  /* 设置上限，取值为按条件选择两个候选值之一。 */
+            int16_t limit = corner ? (road_curve && route != RETURN_X ? 320 : CORNER_WHEEL_LIMIT) : TRACK_SPEED_LIMIT;  /* 设置上限，取值为按条件选择两个候选值之一。 */
             if (extra) {  /* extra非零时。 */
                 left -= extra;  /* 左侧轮速目标扣除右侧量。 */
                 right += extra;  /* 右侧轮速目标累加右侧增量。 */
@@ -2736,7 +2740,7 @@ publish_wheels:
             output_left = output_right = previous;
         } else if (front_sample_now == 4u && mean >= TRACK_REFERENCE_SPEED - 5 &&
             route != RETURN_X && (!mid_valid || abs_i16(mid_error) <= 50)) {
-            int16_t next = previous + 5;
+            int16_t next = previous + (int)PACE_CRUISE_STEP;
             int16_t rise = (next > ROAD_CRUISE_COMMAND ? ROAD_CRUISE_COMMAND : next) - mean;
             if (rise > 0) { output_left += rise; output_right += rise; }
         } else if (front_sample_now == 2u || front_sample_now == 6u ||
@@ -2773,13 +2777,9 @@ publish_wheels:
             tail = (int32_t)join_trim * mean * (int32_t)(SENSOR_ROW_GAP_MM - travel * travel / SENSOR_ROW_GAP_MM) /
                    (int32_t)(1000u * SENSOR_ROW_GAP_MM);
             if (physical_mask & 3u) tail += (physical_mask & 4u) ? 12 : 40;
-            if (physical_mask == 8u) {
-                if (join_side_ticks < 3u) ++join_side_ticks;
-                if (join_side_ticks >= 3u) tail -= 48;
-            } else {
-                join_side_ticks = 0;
-                if (physical_mask & 8u) tail -= 12;
-            }
+            /* 交接以后也不延迟右二的响应。 */
+            if (front_sample_now == 8u || physical_mask == 8u) tail -= 48;
+            else if (physical_mask & 8u) tail -= 12;
             trim = approach_command(trim, tail, 5, 5);
             output_left = mean - trim;
             output_right = mean + trim;
@@ -2826,10 +2826,10 @@ publish_wheels:
             if ((sampled_mask & 17u) || (corner && !single_line) ||
                 (abs_i16(g_car.pace.right - g_car.pace.left) > 160 &&
                  abs_i16(output_right - output_left) < 160))
-                g_car.pace.steer_step = STEER_EDGE_STEP;
+                g_car.pace.steer_step = road_curve ? 18u : STEER_EDGE_STEP;
             else if (corner || route == LOWER_OUT || route == UPPER_OUT || loop_tail ||
                      abs_i16(output_right - output_left) > 80)  /* 半差速超过 40 按持续弯处理。 */
-                g_car.pace.steer_step = STEER_ARC_STEP;
+                g_car.pace.steer_step = road_curve ? 13u : STEER_ARC_STEP;
             else
                 g_car.pace.steer_step = STEER_TRIM_STEP;
         }

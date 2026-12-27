@@ -161,7 +161,7 @@
 #define WHEEL_CIRCUMFERENCE_MM_Q  ((uint32_t)(WHEEL_DIAMETER_MM * 31416u / 10000u))  /* 定义编译期常量或宏 WHEEL_CIRCUMFERENCE_MM_Q。 */
 
 /* ============================= 分段速度（待整定） ============================= */
-#define ROAD_CRUISE_COMMAND   335   /* 仅普通道路提速，弯道和特殊路段仍使用各自目标。 */
+#define ROAD_CRUISE_COMMAND   360   /* 仅普通道路提速，弯道和特殊路段仍使用各自目标。 */
 #define TRACK_REFERENCE_SPEED  305          /* 已跑通赛道的基准，用于计算左右轮的比例 */
 #define BASE_SPEED_STRAIGHT    480          /* 循迹目标轮速绝对值上限 */
 #define CONNECTOR_FOLLOW_LIMIT 340          /* 连接段后半程窄线的单轮上限；宽线仍提前收速 */
@@ -188,7 +188,8 @@
 #define LOST_SEARCH_SPEED      50           /* 丢线前进目标0.05 */
 /* 分开限制前进和差速。轮令 285 通过串口表达为 0.285。G 是速度换算系数乘
  * 1000，估计车速 = 平均轮令 × G / 1000（mm/s）。用两个独立上限约束慢车和快车。 */
-#define PACE_LEARN_COMMAND     160u  /* 尚未得到可信速度反馈时保持原来的标定速度。 */
+#define PACE_LEARN_COMMAND     160u  /* 非起步时保留原来的未标定轮令。 */
+#define PACE_LAUNCH_COMMAND    190u  /* 起步等待编码器标定时的平均轮令目标。 */
 #define PACE_MEAN_COMMAND      (ROAD_CRUISE_COMMAND * 1u) /* 普通巡航平均轮令上限，随巡航基准调整。 */
 #define PACE_ROAD_MM_S         145u  /* 有标定值时的道路前进速度上限，单位 mm/s。 */
 #define PACE_FORK_MM_S         105u   /* 过下十字后为分叉识别留时间。 */
@@ -196,7 +197,9 @@
 #define PACE_APPROACH_CM        36u   /* 距障碍36厘米以内，同时约束轮令与估算速度。 */
 #define PACE_APPROACH_MM_S      95u   /* 36厘米处的估速上限。 */
 #define PACE_CONFIRM_MM_S       65u   /* 距离进入复核区时的估速上限。 */
-#define PACE_STEP_COMMAND        5u   /* 正常前进时，每10 ms平均轮令最多增加5。 */
+#define PACE_CRUISE_STEP        7u   /* 直道起步和巡航提速，每 10 ms 最多加 7。 */
+#define ROAD_INNER_MIN          22   /* 普通弯内轮最低前进轮令，允许更大的差速。 */
+#define PACE_STEP_COMMAND        5u   /* 非直道的前进步长及正常降速步长。 */
 /* 以下步长均按 10 ms 一拍，约束的是左右轮半差速 (右－左)/2。
  * 不改变平均前进量。外侧见线时给急弯留下更快响应，避免慢慢推到线外。 */
 #define STEER_TRIM_STEP           5u  /* 内侧短暂偏航，先轻推。 */
@@ -300,6 +303,7 @@
 #define AVOID_RETURN_EXTRA_MS (200u + AVOID_APPROACH_GRACE_MS)  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_MS。 */
 #define AVOID_BACK_TRIM_MM 145u  /* 定义编译期常量或宏 AVOID_BACK_TRIM_MM。 */
 #define AVOID_BACK_LIMIT_MM 540u /* 回线斜行的上限，达到后进入复核，不是要求直走的距离。 */
+#define AVOID_VERIFY_SPEED      110 /* S9 已对准或沿相邻内侧滚动纠偏时的平均轮令。 */
 #define AVOID_RETURN_EXTRA_SPEED 95  /* 定义编译期常量或宏 AVOID_RETURN_EXTRA_SPEED。 */
 #define AVOID_HANDOFF_MS 150u /* 回线后防止重复触发同一障碍，普通循迹立即生效 */
 #define AVOID_BACK_SPEED_INCREMENT 20 /* S7 向原线斜行及末段接近时的速度增量 */

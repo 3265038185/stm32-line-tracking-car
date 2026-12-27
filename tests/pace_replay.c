@@ -26,7 +26,7 @@ static void calibration(unsigned invert_left, unsigned invert_right)
         pace_drive(&p,t,PACE_STRAIGHT,ROAD_CRUISE_COMMAND,ROAD_CRUISE_COMMAND);
         assert(p.left==p.right && p.left>0);
         assert(p.left<=(int)(p.gain_milli ? PACE_MEAN_COMMAND : PACE_LEARN_COMMAND));
-        assert(p.left-previous<=(int)PACE_STEP_COMMAND && p.scale_q8<=256);
+        assert(p.left-previous<=(int)PACE_CRUISE_STEP && p.scale_q8<=256);
         previous=p.left;
     }
     assert(p.gain_milli>=310 && p.gain_milli<=330);
@@ -66,7 +66,7 @@ static void launch_gap(void)
         assert(p.left==159 && p.right==159 && !p.launch_gap && !p.steady);
     }
     pace_drive(&p,t++,PACE_STRAIGHT,285,285);  /* 再次见线才允许继续按斜坡提速。 */
-    assert(p.left>159 && p.left<=159+(int)PACE_STEP_COMMAND);
+    assert(p.left>159 && p.left<=159+(int)PACE_CRUISE_STEP);
     p.launch_gap=1;
     pace_drive(&p,t++,PACE_GAP,100,100);  /* 寻线主动收速立即生效。 */
     assert(p.left==100 && p.right==100);
@@ -85,7 +85,7 @@ static void mode_changes(void)
     for (t=0;t<120;++t) {
         before=p.left;
         pace_drive(&p,t,PACE_STRAIGHT,285,285);
-        assert(p.left-before<=(int)PACE_STEP_COMMAND && p.left==p.right);
+        assert(p.left-before<=(int)PACE_CRUISE_STEP && p.left==p.right);
     }
     before=p.left;
     /* 直道、内侧轻偏、短空白、回中。输入相同的前进量，不能因为模式切换而变速。 */
@@ -205,6 +205,15 @@ static void geometry(void)
             assert(l+r==570 && (side ? l>r : r>l)); /* 轻微偏航只调差速。 */
         }
     }
+    /* 直角弯左右镜像。持续压到最外路后，内轮能下探到 22，外轮继续推。 */
+    for (side=0;side<2;side++) {
+        l=r=160;
+        for (t=0;t<12;t++) pace_bend(&p,side?16u:1u,0,l,r,&l,&r);
+        assert((side?r:l)==ROAD_INNER_MIN && (side?l:r)==320-ROAD_INNER_MIN);
+        l=r=285;
+        for (t=0;t<20;t++) pace_bend(&p,side?8u:2u,0,l,r,&l,&r);
+        assert((side?l-r:r-l)==180);
+    }
     l=r=RING_CRUISE_SPEED;
     for (t=0;t<8;t++) pace_bend(&p,4,1,l,r,&l,&r);
     assert(l+r==2*RING_CRUISE_SPEED && r>l);
@@ -246,7 +255,7 @@ static void relearn(unsigned stuck)
             pace_sample(&p,i,i/10+1,count,stuck ? 0 : count);
         }
         pace_drive(&p,i,PACE_STRAIGHT,ROAD_CRUISE_COMMAND,ROAD_CRUISE_COMMAND);
-        assert(p.left == p.right && p.left<=before+(int)PACE_STEP_COMMAND);
+        assert(p.left == p.right && p.left<=before+(int)PACE_CRUISE_STEP);
         if (i<70 || stuck) assert(p.gain_milli==1250);
     }
     if (!stuck) assert(p.gain_milli<420 && p.left>=(int)PACE_MEAN_COMMAND-2);

@@ -72,7 +72,6 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     uint32_t return_echo_tick;  /* 声明回线回波时刻。 */
     uint8_t return_near;  /* 声明回线近障。 */
     uint32_t sweep_line_tick;  /* S7先见右侧窄线的时刻，与舵机侧扫相互独立。 */
-    uint8_t back_right_ticks; /* S7 跟住原线后，右二单独连续见线的拍数。 */
     uint8_t sweep_line_phase;  /* 0未开始，1右侧先见线，3中央与右二，2已扫过中央待左侧复核。 */
     uint8_t stripe_state; /* 0未见，1正经过，2单条窄线，3宽区或多条 */
     uint16_t drive_gain; /* 直行标定系数 G，用于接线轮速补偿。 */

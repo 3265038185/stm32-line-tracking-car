@@ -307,9 +307,9 @@ static void launch_replay(int tilt, int late, int one_wheel, double gain)
         mean = (wheel[0] + wheel[1]) / 2;
         if (mean >= 220 && !reached) reached = t;
         assert(mean >= 0 && mean <= (int)PACE_MEAN_COMMAND);
-        if (t < 190) assert(mean <= previous + (int)PACE_STEP_COMMAND + 1);  /* 保留一格串口取整余量。 */
+        if (t < 190) assert(mean <= previous + (int)PACE_CRUISE_STEP + 1);  /* 保留一格串口取整余量。 */
         if (one_wheel || (late && t < 310)) {
-            assert(!g_car.pace.gain_milli && mean <= (int)PACE_LEARN_COMMAND);
+            assert(!g_car.pace.gain_milli && mean <= (int)PACE_LAUNCH_COMMAND);
             if (t == 300) assert(mean >= (int)PACE_FORK_MM_S - 2 && mean <= (int)PACE_FORK_MM_S);
         }
         if (!late && !one_wheel && gain < 0.4 && t >= 185)
@@ -676,7 +676,7 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         assert(avoid_step(&a,100,-1,1,&s,&l,&r) && a.verifying);
         blank=a;
         sensor_select(&s,0);
-        assert(avoid_step(&blank,111,-1,1,&s,&l,&r) && !blank.verifying && !blank.completed);
+        assert(avoid_step(&blank,111,-1,1,&s,&l,&r) && !blank.verifying && !blank.completed && l>0 && r>0);
         sensor_select(&s,2);
         ++total_frame;
         assert(avoid_step(&a,120,-1,1,&s,&l,&r) && l>0 && r>l && !a.completed);
@@ -1154,8 +1154,8 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
             previous=r;
         }
         assert(r<0);
-    } else if (!strcmp(argv[1], "s7-right-flicker")) {
-        /* 中央已验证足够距离。右二短亮不能触发直接交接，连续右二可接弯。 */
+    } else if (!strcmp(argv[1], "s7-right-first")) {
+        /* 中央已验证足够距离。右二只出现一拍也必须立即交接。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;
         avoid_init(&a); a.state=AVOID_BACK; a.stripe_state=a.verifying=1;
         a.signed_feedback=3; a.forward_l=a.forward_r=a.sign_l=a.sign_r=1;
@@ -1163,10 +1163,18 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         a.encoder_tick=a.progressed=a.entered=a.line_seen_tick=100;
         a.encoder_frame=total_frame; a.last_l=110; a.last_r=126;
         a.forward_counts=50u*ENCODER_COUNTS_PER_WHEEL_REV/WHEEL_CIRCUMFERENCE_MM_Q;
+        /* 同时检查主程序。上一拍中央，只有本拍右二，三拍多数仍是中央。 */
+        g_car.avoid=a;
+        g_car.avoid.encoder_tick=g_car.avoid.entered=g_car.avoid.progressed=
+            g_car.avoid.line_seen_tick=g_control_ticks;
+        g_car.pace.valid_motion=1; g_car.pace.gain_milli=320;
+        g_car.pace.frame=total_frame; g_car.pace.sample_tick=g_control_ticks;
+        run(8,0,1);
+        assert(g_car.avoid.completed==1 && g_car.avoid.state==AVOID_NORMAL);
+        assert(g_car.avoid.handoff_tick==g_control_ticks && wheel[0]>wheel[1] && wheel[1]>0);
         sensor_select(&s,8u);
-        assert(avoid_step(&a,101,-1,1,&s,&l,&r) && l==110 && r==126);
-        assert(avoid_step(&a,102,-1,1,&s,&l,&r) && l==110 && r==126 && !a.completed);
-        assert(!avoid_step(&a,103,-1,1,&s,&l,&r) && a.completed==1);
+        assert(!avoid_step(&a,101,-1,1,&s,&l,&r) && a.completed==1);
+        assert(a.state==AVOID_NORMAL && a.handoff_tick==101);
     } else if (!strcmp(argv[1], "s7-cancel-bias")) {
         /* 中排无信号。中央单独见线时撤销回正偏置，右二一旦出现就恢复正常右转。 */
         avoid_t *a=&g_car.avoid;
@@ -1180,7 +1188,9 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         g_car.pace.frame=total_frame; g_car.pace.sample_tick=g_control_ticks;
         run(4,0,5);
         assert(a->state==AVOID_NORMAL && a->completed==1 && wheel[1]==wheel[0] && wheel[0]>0);
-        run(8,0,12);
+        run(8,0,1);
+        assert(a->state==AVOID_NORMAL && wheel[0]>wheel[1] && wheel[1]>0);
+        run(8,0,11);
         assert(a->state==AVOID_NORMAL && wheel[0]>wheel[1] && wheel[1]>0);
     } else if (!strcmp(argv[1], "s4-coast")) {
         /* 右轮先因惯性向前80脉冲，再向后80脉冲，车头的净转角应该接近零。 */

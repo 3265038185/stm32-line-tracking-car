@@ -192,14 +192,14 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
     } else {
         if (mask & 17u) {
             /* 还同时压着内侧时，均速分两级收下去，减少外沿反复亮灭引起的顿挫。 */
-            limit = (mask == 1u || mask == 16u) ? 165 : 185;
-            wanted = (mask == 1u || mask == 16u) ? 127 : 105;
+            limit = (mask == 1u || mask == 16u) ? 182 : 198;
+            wanted = (mask == 1u || mask == 16u) ? 158 : 133;
         } else if (mask & 4u) {
-            limit = 265;
-            wanted = 39;  /* 仅偏半格。 */
+            limit = 280;
+            wanted = 49;  /* 仅偏半格。 */
         } else {
-            limit = 215;
-            wanted = 70;  /* 相邻内侧单路见黑。 */
+            limit = 232;
+            wanted = 90;  /* 相邻内侧单路见黑。 */
         }
         /* 从轻微偏移进入持续纠偏时，先保住前进量。只有外沿压线才需要快速减速。 */
         if (mean > limit) {
@@ -208,7 +208,7 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
         }
         else if (speed > mean) mean = speed > mean + 7 ? mean + 7 : speed;
         if ((mask & 17u) && mean > limit && mean < limit + 7) mean = limit;
-        if (wanted > mean - 36) wanted = mean > 36 ? mean - 36 : 0;
+        if (wanted > mean - ROAD_INNER_MIN) wanted = mean > ROAD_INNER_MIN ? mean - ROAD_INNER_MIN : 0;
         wanted *= sign;
         speed = mean;
     }
@@ -238,7 +238,8 @@ void pace_bend(pace_t *p, uint8_t mask, uint8_t ring, int16_t old_l, int16_t old
  * 例如 G=320、平均轮令 285，估速约 91 mm/s。更快的底盘还要服从道路限速。 */
 static uint32_t forward_limit(const pace_t *p, uint32_t speed, uint8_t cm)
 {
-    uint32_t limit = p->gain_milli ? PACE_MEAN_COMMAND : PACE_LEARN_COMMAND;
+    uint32_t limit = p->gain_milli ? PACE_MEAN_COMMAND :
+        (p->launch_line && p->valid_motion ? PACE_LAUNCH_COMMAND : PACE_LEARN_COMMAND);
     if (p->gain_milli) {
         uint32_t measured = speed * 1000u / p->gain_milli;
         if (measured < limit) limit = measured;
@@ -317,12 +318,15 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
             uint32_t limit = forward_limit(p, cap, cm);
             if (mode != PACE_AVOID && left > 0 && right > 0) {
                 uint32_t last = prev > 0 ? (uint32_t)prev / 2u : 0u;
+                uint32_t rise = mode == PACE_STRAIGHT ? PACE_CRUISE_STEP : PACE_STEP_COMMAND;
                 /* 以实发均值接续下个路段，避免一个探头变化就重新起步。
                  * 仅平滑上限自身的变化，原控制器主动减速和急停始终能直接执行。 */
                 if (!cm && (mode != PACE_GAP || p->launch_gap) &&
                     last > limit + PACE_STEP_COMMAND)
                     limit = last - PACE_STEP_COMMAND;
-                if (limit > last + PACE_STEP_COMMAND) limit = last + PACE_STEP_COMMAND;
+                /* 第一帧回波有时来自近处，沿用原有目标，逐拍衔接临近障碍的速度。 */
+                if (cm > OBSTACLE_STOP_CM && last > limit + 16u) limit = last - 16u;
+                if (limit > last + rise) limit = last + rise;
                 if (p->launch_gap && last && limit > last) limit = last;  /* 漏线时只允许保持或收速。 */
             }
             /* 两侧同时缩放，不能把外轮单独削平，否则实际转弯半径会变大。 */
@@ -363,7 +367,8 @@ void pace_drive(pace_t *p, uint32_t now, pace_mode_t mode, int16_t left, int16_t
          * 在接近当前限速值时开始等电机稳定，允许的8格偏差与 learn_speed 一致。
          * 左右轮令偏离均值各不超过15%，脉冲仍须通过 learn_speed 的双轮一致性检查。 */
         uint32_t mean = (uint32_t)(p->left + p->right) / 2u;
-        uint32_t target = cap == PACE_FORK_MM_S ? cap : PACE_LEARN_COMMAND;
+        uint32_t target = cap == PACE_FORK_MM_S ? cap :
+                          (p->valid_motion ? PACE_LAUNCH_COMMAND : PACE_LEARN_COMMAND);
         p->steady = mean + 8u >= target && mean <= target &&
                     magnitude(p->left - p->right) * 10u <= mean * 3u;
     }
