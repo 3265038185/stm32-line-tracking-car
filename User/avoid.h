@@ -76,6 +76,7 @@ typedef struct {  /* 为一组相关字段或取值定义类型。 */
     uint8_t stripe_state; /* 0未见，1正经过，2单条窄线，3宽区或多条 */
     uint16_t drive_gain; /* 直行标定系数 G，用于接线轮速补偿。 */
     uint8_t bypass_reached; /* 达到直行目标后保持停轮，防止等扫描时重新起步。 */
+    uint32_t last_center_tick; /* S9 最近一次可信中央窄线的节拍，侧路不刷新。 */
     uint8_t clear_scans; /* S5 连续完整右扫净空次数，最多两次。 */
     int16_t side_cm;             /* 本次侧向测距值，-1 表示当前没有新的测量。 */
     /* 侧向扫程结果：-1 为无效，0 为已测但无回波，正值为距离（厘米）。 */

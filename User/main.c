@@ -652,6 +652,14 @@ static uint16_t approach_speed_limit(uint8_t cm)
 static void control_step(void)  /* 接口用途：执行一次10毫秒控制，采样后决定轮速。 */
 {
     static uint8_t missing = 0, fault = 0;  /* 计算并保存丢线标志。 */
+    /* 回线后只在内侧窄线短时平滑左右轮。急弯、丢线保护和新障碍优先。 */
+    enum { JOIN_SIDE_SPEED = 215 };  /* 内侧单路纠偏时的平均轮令目标。 */
+    /* 车速标定很高时，直接用原有道路限速曲线，避免出口来不及对线。 */
+    uint8_t ramp_room = g_car.pace.gain_milli * JOIN_SIDE_SPEED <= PACE_ROAD_MM_S * 1000u;
+    static uint8_t join_ticks;
+    static int16_t join_trim;  /* 以车速的千分数记录交接时还需保留的差速。 */
+    static uint32_t join_start;
+    static uint8_t shown_avoid;
     static uint8_t previous_stop = 1; /* 急弯回正时两轮可以瞬间为零，仍属于循迹 */
     static uint8_t shown_fault = 0;  /* 清零或复位已显示的故障。 */
     const char *ring_event = 0;  /* 清零或复位OLED路线提示。 */
@@ -1079,6 +1087,16 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
         g_car.avoid.drive_gain = g_car.pace.gain_milli; /* 回转时保留巡航标定值。 */
         if (avoid_step(&g_car.avoid, g_control_ticks, echo, eligible, &raw_line,
                        &output_left, &output_right)) {  /* 按位检查指定信号，依据结果决定是否执行。 */
+            /* LINE OK 仅表示已经出环，不能让旧文字覆盖避障的当前阶段。 */
+            if (shown_avoid != g_car.avoid.state && g_car.avoid.state != AVOID_FAILED) {
+                static const char * const phases[] = {
+                    "TRACK", "S1 CHECK", "S2 LEFT", "S3 OUT", "S4 ALIGN",
+                    "S5 PASS", "S6 RIGHT", "S7 BACK", "S8 ALIGN", "S9 SEEK"
+                };
+                shown_avoid = g_car.avoid.state;
+                oled_show_ring(shown_avoid <= AVOID_SEEK ? phases[shown_avoid] : "GAP");
+            }
+            join_ticks = 0;
             g_car.sensor = raw_line;  /* 设置探头，取值为原始值黑线。 */
             previous_stop = 1;  /* 将上次停车置为1。 */
             gap_memory_valid = 0;  /* 清零或复位gap_memory_valid。 */
@@ -1163,9 +1181,33 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             output_right = previous_right = g_car.pace.right;
             /* S7/S9 已经确认回线，本拍交给普通循迹。只让断线接近保留过渡。 */
             rejoining = g_car.avoid.handoff_guard == AVOID_GAP_GUARD;
+            /* 起绕前可能还锁着上一个弯，回线后不能沿用旧弯的方向和计时。 */
+            if (!rejoining && g_car.avoid.completed) {
+                corner = corner_candidate = branch_lock = exit_guard = 0;
+                g_car.pace.trim_ticks = g_car.pace.edge_ticks = 0;
+                /* 若道路限速比内侧纠偏的目标还低，直接交给原有的限速器。
+                 * 两套斜坡叠加会压低差速，车头在探头间的白缝中停留过久。 */
+                if (previous_left > 0 && previous_right > 0 && (raw_line.raw & 4u) &&
+                    ramp_room) {
+                    join_ticks = 1500u / CONTROL_PERIOD_MS;
+                    join_start = g_car.odom.distance_mm;
+                    /* 车头居中时仍有航向误差。半差速/车速约为 -轮距×航向角/(2×前探距)。
+                     * 只在双轮方向可信时使用，且把修正量限制在车速的 18% 以内。 */
+                    join_trim = g_car.avoid.signed_feedback == 3u &&
+                        g_car.avoid.heading_rad >= -0.4f && g_car.avoid.heading_rad <= 0.4f &&
+                        (previous_right - previous_left) * g_car.avoid.heading_rad < 0.0f ?
+                        (int16_t)(-625.0f * g_car.avoid.heading_rad) : 0;
+                    if (join_trim > 180) join_trim = 180;
+                    if (join_trim < -180) join_trim = -180;
+                }
+            }
         }
     }
-    /* 下圆出口只用左二、中央、右二选线；完整五位仍用于终点与遥测。 */
+    if (shown_avoid && g_car.avoid.state == AVOID_NORMAL) {
+        shown_avoid = 0;
+        oled_show_ring("TRACK");
+    }
+    /* 出环时只选中间三路，原始五路仍用于终点和遥测。 */
     if (route == UPPER_IN && (crossing || leaving_loop))
         physical_mask = tangent_line(physical_mask, exit_branch);
     /* 普通循迹刚接管时仍可能跨在原入口。只在这一排间距内选取
@@ -1811,7 +1853,11 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
             }
             steer = lower_exit_steer;
             direct_steer = 1;  /* 将direct_steer置为1。 */
-            base = crossing ? LOOP_ALIGN_SPEED : BASE_SPEED_ALIGN;  /* 先以低速穿过切点，离开时再逐拍提速。 */
+            /* 切点有可信线时与正常对线速度接续，同时放大差速以保持曲率。 */
+            if (ramp_room && crossing && !exit_seek_ticks && physical_mask && !obstacle_nearby && !approach_object) {
+                base = BASE_SPEED_ALIGN;
+                steer = steer * BASE_SPEED_ALIGN / LOOP_ALIGN_SPEED;
+            } else base = crossing ? LOOP_ALIGN_SPEED : BASE_SPEED_ALIGN;  /* 先以低速穿过切点，离开时再逐拍提速。 */
             /* 车头已经沿出口直线、两排同时居中时，平稳衔接下一段。
              * 侧线干扰、无中央线或开始寻线时仍用原来的低速。 */
             if (crossing && !exit_seek_ticks && physical_mask == 4u && front_sample_now == 4u &&
@@ -1819,7 +1865,8 @@ static void control_step(void)  /* 接口用途：执行一次10毫秒控制，�
                 base = BASE_SPEED_ALIGN;  /* 两排都已对正，可以提前用离开切点的速度。 */
             /* 双排连续对正即可边验证离开切点边提速。 */
             if (leaving_loop && exit_centered && !obstacle_nearby)  /* 所列条件同时成立时。 */
-                base += (exit_centered < 20u ? exit_centered : 20u) * 4;  /* 左右轮平均速度目标累加右侧增量。 */
+                base += ramp_room ? (exit_centered < 40u ? exit_centered : 40u) * 2 :
+                                    (exit_centered < 20u ? exit_centered : 20u) * 4;  /* 左右轮平均速度目标累加右侧增量。 */
             /* 离线后继续等速前推会越走越远。先以小前进量沿最近确认的
              * 偏移纠正；连续无前排反馈后交还给正常丢线回扫。 */
             if (!physical_mask && !exit_seek_ticks) {  /* 所列条件同时成立时。 */
@@ -2670,6 +2717,34 @@ publish_wheels:
             output_right += lift;
         }
     }
+    if (join_ticks) {
+        int16_t prev = (g_car.pace.left + g_car.pace.right) / 2;
+        int16_t trim = (g_car.pace.right - g_car.pace.left) / 2;
+        uint32_t travel = g_car.odom.distance_mm - join_start;
+        /* 只跨过约一排探头的距离。外侧、连续偏航或路口立即按正常循迹处理。 */
+        if (stop || fault || corner || crossing || leaving_loop || approach_object ||
+            obstacle_nearby || state != RUN_LINEFOLLOW || (physical_mask & 17u) ||
+            (physical_mask & 10u) == 10u || prev <= 0 || travel >= SENSOR_ROW_GAP_MM ||
+            (missing && g_control_ticks - missing_since >= 200u / CONTROL_PERIOD_MS)) {
+            join_ticks = 0;
+        } else {
+            int16_t mean = prev;
+            int16_t tail;
+            if (physical_mask && !missing) {
+                int16_t goal = (physical_mask & 4u) ? TRACK_REFERENCE_SPEED : JOIN_SIDE_SPEED;
+                mean = approach_command(prev, goal, 4, 4);
+            }
+            /* 车头刚回到线时先保持航向修正，随行程按二次曲线平滑撤掉。 */
+            tail = (int32_t)join_trim * mean * (int32_t)(SENSOR_ROW_GAP_MM - travel * travel / SENSOR_ROW_GAP_MM) /
+                   (int32_t)(1000u * SENSOR_ROW_GAP_MM);
+            if (physical_mask & 3u) tail += (physical_mask & 4u) ? 12 : 40;
+            if (physical_mask & 24u) tail -= (physical_mask & 4u) ? 12 : 40;
+            trim = approach_command(trim, tail, 5, 5);
+            output_left = mean - trim;
+            output_right = mean + trim;
+            --join_ticks;
+        }
+    }
     previous_stop = stop;  /* 设置上次停车，取值为停轮请求。 */
     /* 路线状态只选方向。除入环分叉和接近障碍外，所有路段共用相同的配速，
      * 即使直线、转弯、路口在几拍内来回切换，也不再各自加载增速倍率。 */
@@ -2728,7 +2803,16 @@ publish_wheels:
             g_car.pace.steer_step = STEER_EDGE_STEP;
         if (route == LOWER_CLEAR || route == LOWER_IN ||
             (route == LOWER_OUT && g_control_ticks - lower_entry_tick < LOWER_COMMIT_TICKS))
-            g_car.pace.road_limit = PACE_ENTRY_MM_S;
+        {
+            /* 第一个分叉后限制重新加速的峰值。交给 pace 同比缩放两轮，
+             * 不改两轮差速比例。已受实际车速限制的快车保持原有轨迹。 */
+            uint32_t entry = PACE_ENTRY_MM_S;
+            if ((route == LOWER_CLEAR || route == LOWER_IN) && g_car.pace.gain_milli) {
+                uint32_t cruise = (210u * g_car.pace.gain_milli + 999u) / 1000u;
+                if (entry > cruise) entry = cruise;
+            }
+            g_car.pace.road_limit = (uint16_t)entry;
+        }
         else if (route == LOWER_FIRST && !crossing)
             g_car.pace.road_limit = PACE_FORK_MM_S -
                 (PACE_FORK_MM_S - PACE_ENTRY_MM_S) * fork_preview / 3u;

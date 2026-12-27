@@ -215,6 +215,10 @@ static void obstacle_course(int gap, int no_exit, int extra_lines)  /* 接口用
             int l=wheel[0], r=wheel[1];  /* 计算并保存左。 */
             avoid_state_t prior=g_car.avoid.state;  /* 设置prior，取值为运行阶段。 */
             run(front, mid, 1);  /* 调用 run。 */
+            if (g_car.avoid.state == AVOID_BACK) assert(ring_label && !strncmp(ring_label,"S7 BACK",7));
+            if (g_car.avoid.state == AVOID_SEEK) assert(ring_label && !strncmp(ring_label,"S9 SEEK",7));
+            if (prior == AVOID_BACK && g_car.avoid.state == AVOID_NORMAL)
+                assert(ring_label && !strncmp(ring_label,"TRACK",5));
             if (prior==AVOID_BACK && g_car.avoid.state==AVOID_BACK && !gap && !extra_lines &&
                 (l || r) && (wheel[0] || wheel[1]) && !g_car.avoid.return_near &&
                 g_car.avoid.stripe_state && !g_car.avoid.limit_check && !g_car.avoid.confirm_from_gap) {  /* 所列条件同时成立时。 */
@@ -655,6 +659,36 @@ int main(int argc, char **argv)  /* 接口用途：运行固件主循环。 */
         s_encoder_total[AT8236_CH_FR]+=320;  /* s_encoder_total[AT8236_CH_FR]累加右侧增量。 */
         ++total_frame;  /* 有效累计帧计数加一。 */
         assert(avoid_step(&a,102,-1,1,&s,&l,&r) && a.state==AVOID_NORMAL);  /* 校验模拟结果，不满足条件时报告失败。 */
+    } else if (!strcmp(argv[1], "seek-side-clock")) {
+        /* 左二能用于纠偏，不能代替中央确认。持续全白不享受侧路的 400 ms。 */
+        avoid_t a, blank; sensor_t s={0}; int16_t l,r;
+        avoid_init(&a); a.state=AVOID_SEEK; a.encoder_tick=a.entered=100;
+        a.stripe_state=1; a.signed_feedback=3; a.encoder_frame=total_frame;
+        sensor_select(&s,4);
+        assert(avoid_step(&a,100,-1,1,&s,&l,&r) && a.verifying);
+        blank=a;
+        sensor_select(&s,0);
+        assert(avoid_step(&blank,111,-1,1,&s,&l,&r) && !blank.verifying && !blank.completed);
+        sensor_select(&s,2);
+        ++total_frame;
+        assert(avoid_step(&a,120,-1,1,&s,&l,&r) && l>0 && r>l && !a.completed);
+        ++total_frame;
+        assert(avoid_step(&a,141,-1,1,&s,&l,&r) && !a.verifying && !a.completed);
+    } else if (!strcmp(argv[1], "seek-slits")) {
+        /* 接弯时交替压中央、白缝和左二。仅中央可交接，间隙内两轮保持前进。 */
+        avoid_t a; sensor_t s={0}; int16_t l,r; unsigned t;
+        avoid_init(&a); a.state=AVOID_SEEK; a.encoder_tick=a.entered=100;
+        a.heading_rad=-0.20f; a.lateral_mm=21; a.stripe_state=1;
+        a.signed_feedback=3; a.sign_l=a.sign_r=a.forward_l=a.forward_r=1;
+        a.encoder_frame=total_frame;
+        for (t=0;t<50;t++) {
+            sensor_select(&s,t%5==0 ? 4 : (t%2 ? 0 : 2));
+            s_encoder_total[AT8236_CH_FL]=s_encoder_total[AT8236_CH_FR]=4*t;
+            ++total_frame;
+            assert(avoid_step(&a,100+t,-1,1,&s,&l,&r) && l>0 && r>0 && !a.completed);
+        }
+        sensor_select(&s,4);
+        assert(!avoid_step(&a,150,-1,1,&s,&l,&r) && a.completed && a.state==AVOID_NORMAL);
     } else if (!strcmp(argv[1], "seek-bend")) {
         /* 回线时相对旧直线已转过约 16 度，前排居中，车心仍在原道附近。 */
         avoid_t a; sensor_t s={0}; int16_t l,r;
